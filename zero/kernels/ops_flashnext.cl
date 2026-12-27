@@ -1133,7 +1133,14 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
                          ) {
   const int i = get_group_id(1), m = r0 + i, lid = get_local_id(0), nv = (pos0 + m + 1) / QR;
   __global const uint* su = (__global const uint*)(sc + (size_t)i * lds);
+// -DQSA_R11 (ARC_QSA_R11, bit for bit): three radix passes over 11 / 11 / 10 bits (bins 2048 / 2048 / 1024) and one
+// score pass that keeps each thread's greater-than / equal bit words in registers for the mask, instead of four 8-bit
+// passes and two mask score passes; the same mask
+#ifdef QSA_R11
+  __local uint hist[2048];
+#else
   __local uint hist[256];
+#endif
   __local uint sel[2];  // prefix, rank left
   uint prefix = 0, pmask = 0, k = (uint)ntop;
   const bool all = nv <= ntop;
@@ -1144,6 +1151,54 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
     barrier(CLK_LOCAL_MEM_FENCE);
   }
 #endif
+#ifdef QSA_R11
+  if (!all) {
+    // three radix passes over 11 / 11 / 10 bits (all 32 bits, bins 2048 / 2048 / 1024): one score pass fewer
+    // and fewer barriers than the four 8-bit passes; identical counts, bin and rank
+    const int psh[3] = {21, 10, 0}, pwd[3] = {11, 11, 10};
+    for (int pass = 0; pass < 3; ++pass) {
+      const int shift = psh[pass], bins = 1 << pwd[pass], mask = bins - 1;
+      for (int b = lid; b < bins; b += 256) hist[b] = 0;
+      barrier(CLK_LOCAL_MEM_FENCE);
+      uint rb = 256, rn = 0;
+      for (int b = lid; b < nv; b += 256) {
+        const uint u = su[b];
+        if ((u & pmask) != prefix) continue;
+        const uint bin = (u >> shift) & (uint)mask;
+        if (bin != rb) {
+          if (rn) atomic_add(&hist[rb], rn);
+          rb = bin, rn = 0;
+        }
+        ++rn;
+      }
+      if (rn) atomic_add(&hist[rb], rn);
+      barrier(CLK_LOCAL_MEM_FENCE);
+      const int per = bins / 256;
+      uint tot = 0;
+      for (int j = 0; j < per; ++j) tot += hist[bins - 1 - (lid * per + j)];
+      const uint incl = work_group_scan_inclusive_add(tot), excl = incl - tot;
+      if (excl < k && (incl >= k || lid == 255)) {
+        const uint kr = k - excl;
+        uint cum = 0;
+        for (int j = 0; j < per; ++j) {
+          const int bin = bins - 1 - (lid * per + j);
+          const uint c = hist[bin];
+          if (cum + c >= kr) {
+            sel[0] = prefix | ((uint)bin << shift);
+            sel[1] = kr - cum;
+            break;
+          }
+          cum += c;
+        }
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      prefix = sel[0];
+      k = sel[1];
+      pmask |= (uint)mask << shift;
+      barrier(CLK_LOCAL_MEM_FENCE);
+    }
+  }
+#else
   if (!all)
     for (int shift = 24; shift >= 0; shift -= 8) {
       hist[lid] = 0;
@@ -1198,12 +1253,35 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
       pmask |= 255u << shift;
       barrier(CLK_LOCAL_MEM_FENCE);
     }
+#endif
   // prefix = the ntop-th largest score; k = how many of the scores equal to it are taken (the lowest blocks)
   const int nw = (nv + 31) / 32, per = (nw + 255) / 256, w0 = lid * per, w1 = min(nw, w0 + per);
+#ifdef QSA_R11
+  // (one score pass: the greater-than and equal bits of each thread's words are kept in registers, then the equal
+  //  bits take the rank left from the work-group scan of their popcounts, in block order; the same mask)
+  uint gtw[QSA_LW], eqw[QSA_LW], eq = 0;
+  for (int jw = 0; jw < w1 - w0; ++jw) {
+    const int w = w0 + jw;
+    const int b0 = w * 32, b1 = min(nv, b0 + 32);
+    uint g = 0, e = 0;
+    for (int b = b0; b < b1; ++b) {
+      const int j = b - b0;
+      if (all) g |= 1u << j;
+      else {
+        const uint u = su[b];
+        if (u > prefix) g |= 1u << j;
+        else if (u == prefix) e |= 1u << j;
+      }
+    }
+    gtw[jw] = g, eqw[jw] = e, eq += popcount(e);
+  }
+  uint before = work_group_scan_exclusive_add(eq);
+#else
   uint eq = 0;
   if (!all)
     for (int b = w0 * 32; b < min(nv, w1 * 32); ++b) eq += QSA_SU(b) == prefix;
   uint before = work_group_scan_exclusive_add(eq);
+#endif
 #ifdef QSA_LIST
   // (each word's seen tiles as a bit mask, QSA_TPW tiles of QSA_BPT blocks a word, built as the word is: counted by
   //  popcount, written by ctz. Step 2, 2026-12-09: step 1 scanned each tile's blocks twice, and qsa_select took
@@ -1216,8 +1294,27 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
   for (int jw = 0; jw < w1 - w0; ++jw) {  // (w1 - w0 <= QSA_LW: the host's rule)
     const int w = w0 + jw;
 #else
-  for (int w = w0; w < w1; ++w) {
+  for (int jw = 0; jw < w1 - w0; ++jw) {
+    const int w = w0 + jw;
 #endif
+#ifdef QSA_R11
+    uint bits = gtw[jw];
+    if (!all) {
+      uint e = eqw[jw];
+      while (e && before < k) {
+        const int j = ctz(e);
+        bits |= 1u << j;
+        ++before;
+        e &= e - 1u;
+      }
+    }
+#ifdef QSA_OWN
+    {
+      const int ownb = (pos0 + m) / QR;
+      if (ownb >= w * 32 && ownb < w * 32 + 32 && ownb < nv) bits |= 1u << (ownb - w * 32);
+    }
+#endif
+#else
     uint bits = 0;
     for (int j = 0; j < 32; ++j) {
       const int b = w * 32 + j;
@@ -1235,6 +1332,7 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
 #endif
       bits |= (take ? 1u : 0u) << j;
     }
+#endif
     mask[(size_t)m * qmw + w] = bits;
 #ifdef QSA_LIST
     {

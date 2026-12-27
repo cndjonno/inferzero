@@ -1037,6 +1037,11 @@
   5 % there with one conversation (#121); their gain of 3-7 % with 4-8 conversations at once stays only with
   `ARC_XHOST=2` set by hand.
   `ARC_XHOST=0` turns it off; iGPUs have no RAM tier and are unchanged.
+- **QSA block selection: `ARC_QSA_R11` on integrated GPUs** (`qsa_select`, `zero/kernels/ops_flashnext.cl`): three radix passes
+  over 11 / 11 / 10 bits (2048 / 2048 / 1024 bins) and one score pass that keeps each thread's greater-than / equal
+  bits in registers for the mask, instead of four 8-bit passes and two mask score passes. Bit-identical logits
+  (`8d91da13…` on the Qwen4 35B A3B GSQ-RCO + ngram 4k prompt + 4 tokens). Paired `--prof-gen`: `qsa_select`
+  4.0-5.1 -> 3.6-4.3 ms at 16k (4k: 3.6-4.0 -> 3.4-3.7 ms).
 - **Muse Glimmer is checked on every weight type.** `tools/make_tiny_glimmer` writes a small Glimmer with the real
   file's layout and random weights, of any GGUF type or the real file's mix; it shares its encoders and writer with
   `make_tiny_inkling2` (`tools/tiny_gguf.h`). KL against the f32 reference on 26 types: 0.0006-0.0044 (the real mix

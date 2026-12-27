@@ -2563,6 +2563,10 @@ That property is what every speed change is held to:
   54 ok, 0 not ok, the decoding tile (=1) bit for bit with decode_w8 + the tile. Speed: none (an opt-in form removed);
   memory: none.
 
+- **2026-12-27, QSA `qsa_select` with 11 / 11 / 10-bit radix passes and a single mask score pass, opt-in
+  (`ARC_QSA_R11`; `zero/kernels/ops_flashnext.cl`, `zero/engine_qwen.h`).** Bit for bit (`8d91da13…`, Qwen4 35B A3B
+  GSQ-RCO + ngram, 4k prompt + 4 tokens). Paired `--prof-gen --n 8` on the new Qwen4 GSQ model, 155H: at 16k
+  `qsa_select` 4.04-5.13 -> 3.63-4.29 ms (-14 %), share 1.0-1.2 -> 0.9-1.0 %; at 4k 3.60-4.04 -> 3.42-3.66 ms.
 - **2026-12-21, Muse Glimmer on every weight type, checked with a tiny synthetic model** (`tools/make_tiny_glimmer.cpp`,
   `tools/tiny_gguf.h`; `tools/ref_glimmer.h` REF_ATTQ; `zero/gemm_check.h` the attention's shapes). No engine change:
   the check of every GGUF type the engine reads (CONTRIBUTING.md 3.2) without the 16 GB model. The tiny model has the
