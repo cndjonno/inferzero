@@ -970,8 +970,12 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     const int th = moe_rg_th();
     const std::string th_defs =
         th != 16 || (xdefs.empty() && moe_rg_whole()) ? " -DRG_TH=" + std::to_string(th) : std::string();
+    static const int rg_ng_down = getenv("ARC_MOE_RG_NG") ? std::max(1, atoi(getenv("ARC_MOE_RG_NG")))
+                                             : (zrt::integrated() && !cl_.sg8 ? 8 : 1);
+    const int rg_ng = i == 2 && !cl_.sg8 && E % (16 * rg_ng_down) == 0 ? rg_ng_down : 1;
+    const std::string ng_defs = rg_ng > 1 ? " -DRG_NG=" + std::to_string(rg_ng) : std::string();
     const std::string rg_defs = "-DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul +
-                                (ink_up ? ink_situ_defs() : std::string()) + fold_defs + th_defs;
+                                (ink_up ? ink_situ_defs() : std::string()) + fold_defs + th_defs + ng_defs;
     const std::string rg_opts = "-cl-intel-256-GRF-per-thread " + rg_defs;
     // (the DP4a form at 128 registers: gemm::GpuDefaults::moe_rg_grf128, Lunar Lake; ARC_MOE_RG_GRF=128 / 256 on any
     //  kind. The XMX form below keeps 256; so do the folded passes and Inkling's up pass by default, not checked at 128)
@@ -1016,7 +1020,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
           else
             set_args(kk, 0, L.ex_q[i], N, K, tabs_, a, as, cc, M, ldc, ac, tl, ts, ng, stok_, um, swt_, us, kv);
           if (ink_up) set_last_arg(kk, ink_esc_gu(L.il));  // (-DMOE_SITU: the last argument, 18 / 20)
-          size_t gws[2] = {(size_t)N, ny}, lws[2] = {16, 1};
+          size_t gws[2] = {(size_t)(N / rg_ng), ny}, lws[2] = {16, 1};
           // (--prof: this launch's experts from the chunk's counts, in its own tiles; both passes where folded; on XMX
           //  when it is the XMX form)
           const ProfX p = prof_x(big ? x.rg_tm : x.tm, e0, e0 + ng);
