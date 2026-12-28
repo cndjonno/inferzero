@@ -1037,6 +1037,15 @@
   5 % there with one conversation (#121); their gain of 3-7 % with 4-8 conversations at once stays only with
   `ARC_XHOST=2` set by hand.
   `ARC_XHOST=0` turns it off; iGPUs have no RAM tier and are unchanged.
+- **Qwen4 / Flash Next prompt chunks before the last skip the last layer's FFN and attention output.** The last
+  layer still computes its q/k/v, writes its KV cache and updates its QSA pooled keys/tail; its attention kernel,
+  QSA queries/scores/masks, output projection/gate, FFN and final combine only fed the discarded residual stream of a
+  non-final prompt chunk. Bit-identical logits on Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS (`--ctx 4096 --chunk 512
+  --tokens-file ... --dump-logits`: `9227332d…` before and after); at chunk 512, 7 non-final chunks lose 7
+  `attention`, 14 `gemm_o`, 6 `qsa_score`/`qsa_select`, 35 `moe_gateup`, 14 `moe_down`, 14 `hc_down`, 7 `hc_upmix`,
+  7 `gemm_router` and 14 `decode_w8` launches. Affected kernels: `attention` 3002.6 -> 2778.1 ms, `gemm_o` 358.9 ->
+  329.9 ms, `qsa_score` 41.9 -> 38.0 ms. Skipped when MTP, DFlash2, debug rows, batch, `ARC_MOE_SEG` segmentation or
+  a partial stage is active.
 - **Muse Glimmer is checked on every weight type.** `tools/make_tiny_glimmer` writes a small Glimmer with the real
   file's layout and random weights, of any GGUF type or the real file's mix; it shares its encoders and writer with
   `make_tiny_inkling2` (`tools/tiny_gguf.h`). KL against the f32 reference on 26 types: 0.0006-0.0044 (the real mix

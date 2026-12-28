@@ -2563,6 +2563,22 @@ That property is what every speed change is held to:
   54 ok, 0 not ok, the decoding tile (=1) bit for bit with decode_w8 + the tile. Speed: none (an opt-in form removed);
   memory: none.
 
+- **2026-12-28, Qwen4 / Flash Next: prompt chunks before the last skip the last layer's FFN and attention output**
+  (`zero/engine.h`: `last_ffn_skip_`, `attn_cache_only_`; `zero/engine_qwen.h`: `qsa_seq`, `layer_attn`). The last
+  layer still runs the q/k/v GEMM, `attn_prep` (KV cache) and QSA `qsa_pool` / `qsa_tail`; a non-final prompt chunk's
+  residual stream is discarded, so its attention kernel, QSA `qsa_q` / `qsa_score` / `qsa_select`, output projection
+  and gate, `hc_combine`, FFN `hc_mix`, `layer_moe` (router, shared and routed experts), final combine and their
+  `decode_w8` are not run. Bit-identical final logits on Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS (`--ctx 4096 --chunk 512
+  --tokens-file q4_ids4096.txt --n 1`, A B B A, 5 s gaps): all four dumps
+  `9227332d243b2be69ccb29604844294228fc85615cbece2be9e8a31ac6900773`.
+  - Profile at chunk 512 (7 non-final chunks of 8; QSA layer 39 plus FFN): `attention` 80 -> 73 launches
+    (3002.6 -> 2778.1 ms), `gemm_o` 160 -> 146 (358.9 -> 329.9 ms), `qsa_score` / `qsa_select` 80 -> 74 (41.9 ->
+    38.0 / 13.3 -> 12.3 ms), `moe_gateup` 1568 -> 1533, `moe_down` 632 -> 618, `hc_down` 1280 -> 1266, `hc_upmix`
+    640 -> 633, `gemm_router` 320 -> 313, `decode_w8` 1430 -> 1416.
+  - Total profiled GPU time mean 30.82 -> 30.62 s (−0.65 %; raw TTFT was thermal-bound); divided by `gemm_qkv`:
+    15.43 / 15.62 -> 15.49 / 15.47 (clock-normalized). The isolated kernel reductions above are the proof.
+  - Runs only on `hp.hc && hp.moe` models with full stages, no MTP block, DFlash2, debug rows, batch or `ARC_MOE_SEG`
+    segmentation; skipped there so their state is unchanged.
 - **2026-12-21, Muse Glimmer on every weight type, checked with a tiny synthetic model** (`tools/make_tiny_glimmer.cpp`,
   `tools/tiny_gguf.h`; `tools/ref_glimmer.h` REF_ATTQ; `zero/gemm_check.h` the attention's shapes). No engine change:
   the check of every GGUF type the engine reads (CONTRIBUTING.md 3.2) without the 16 GB model. The tiny model has the
