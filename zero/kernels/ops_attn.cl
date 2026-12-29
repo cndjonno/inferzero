@@ -829,7 +829,9 @@ __kernel void attn_gate_h8r(__global const float* att, __global const float* qkv
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = 0.0f;
     }
+#ifndef H8N_NOROWS  // (ARC_H8_ROWS=0: every product that reads this input takes the rotated rows)
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
+#endif
 #pragma unroll
     for (int i = 0; i < 16; ++i) rowv[base + i] = v[i];
   }

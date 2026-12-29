@@ -421,7 +421,7 @@ Three of these points aren't obvious:
 | Whisper's decoder | [LN → qkv, KV store] · [self-attention] · [out + residual] · [LN → cross q] · [cross-attention, combine by way 7] · [cross out + residual] · [LN → fc1, GELU] · [fc2 + residual] | 8 | 16 | |
 | Encoders (Whisper, ViT, Gemma's audio), per layer per window or image | [LN → qkv] · [attention] · [out + residual] · [LN → fc1 / up, activation] · [down + residual] | 5 | ~10 | (once per input, not per token) |
 
-The gap is largest where today's chain has the most norm, quantization and elementwise launches: DeepSeek (~4.6x its floor), Inkling (3.5x), Flash Next (2.2x), the 27B (2.2x), Gemma (2.8x). On the 125H, replay_probe's tiny kernels cost ~1.5-2 µs a launch, but in the real models the GPU idles ~7 µs between dependent kernels (xe2-tuning.md: the 35B 5.2 ms of a 51.8 ms token over 692 launches), so Inkling's gap of ~970 launches is ~7 ms of a ~115 ms token. On the laptop the floor is about fewer passes over memory (each fused norm, quantization and elementwise step reads and writes its row once less), more than about launch cost. On the B60 (2.7 µs under Windows) the same gap is ~2.6 ms of a ~35 ms token. q / k norm in the q / k / v epilogue needs a work-group's N tile to cover whole heads (head size 128 / 256). The planner either picks such a tile or moves the norm into the attention's prologue. A split decode attention (split over the keys) stays one launch only with way 7 below.
+The gap is largest where today's chain has the most norm, quantization and elementwise launches: DeepSeek (~4.6x its floor), Inkling (3.5x), Flash Next (2.2x), the 27B (2.2x), Gemma (2.8x). On the 125H, replay_probe's tiny kernels cost ~1.5-2 µs a launch, but in the real models the GPU idles ~7 µs between dependent kernels (tuning.md: the 35B 5.2 ms of a 51.8 ms token over 692 launches), so Inkling's gap of ~970 launches is ~7 ms of a ~115 ms token. On the laptop the floor is about fewer passes over memory (each fused norm, quantization and elementwise step reads and writes its row once less), more than about launch cost. On the B60 (2.7 µs under Windows) the same gap is ~2.6 ms of a ~35 ms token. q / k norm in the q / k / v epilogue needs a work-group's N tile to cover whole heads (head size 128 / 256). The planner either picks such a tile or moves the norm into the attention's prologue. A split decode attention (split over the keys) stays one launch only with way 7 below.
 
 `ARC_GEMM_PLAN=1` prints three numbers per model, so each fusion shows how much is left:
 - today's launches a token;
@@ -450,7 +450,7 @@ Not proposed:
 
 **Why it matters on the laptop too:** in the real models, the GPU idles ~7 µs between dependent kernels on the
 125H. The 35B spends 5.2 ms of a 51.8 ms token on that over 692 launches, the 27B 6.8 of 208.7 over 933
-(xe2-tuning.md). replay_probe's 1.5-2 µs is for tiny kernels, not a model's. So Inkling's ~970 launches above its
+(tuning.md). replay_probe's 1.5-2 µs is for tiny kernels, not a model's. So Inkling's ~970 launches above its
 floor cost ~7 ms of a ~115 ms token, and the lowest count below would save ~7 ms against today.
 
 The floor above is what ways 1-8 reach. The lowest count possible without a persistent kernel is set by the true
@@ -683,7 +683,7 @@ what something still runs:
 - older forms that one kind still picks as its fastest.
 
 A form is removed only after the owners' runs on the newest release show no kind picks it: the same rule as a
-default (docs/xe2-tuning.md: owners' winners become the kind's default), measured, never assumed.
+default (docs/tuning.md: owners' winners become the kind's default), measured, never assumed.
 
 **First target:** Qwen4 35B-A3B decode without a drafter, on the box's B580 and A770, then its 245K iGPU. Checks: the
 logits bit for bit with `ARC_MEGA=0`, plain A B B A generation speed, the launches a token in `ARC_GEMM_PLAN`, and
@@ -731,7 +731,7 @@ These become one submission layer under `gemm::run` and the other kernels (`zero
 
 `replay_probe`'s numbers decide the preset, and a new card runs the probe once and caches the answer like the tuning cache. Kernels never call the list API themselves. That keeps one place that knows how a token's launches are recorded, so replay works for every model and not only for Inkling's `fix/replay-inkling`. The host budget in 3.8 counts this layer's work too.
 
-**Replay part: removed 2026-12-05 (the user).** In the engine, replay was neutral or slower than the immediate list on every card measured (a Pro B60 within the noise; Qwen4 -0.6 to -5 % on two Pro B60s and a Pro B50; a 35B -12 % on an older release), although `replay_probe` halved a launch's cost in isolation. The launches it saved were already overlapped with the GPU's work. So the submission layer has two forms: the immediate list, and Alchemist's batched lists (`ARC_BATCH`). `bench/replay_probe.cpp` stays, so a card can still be measured; replay comes back only where a card measures it faster than the immediate list ([xe2-tuning.md](xe2-tuning.md) section 20).
+**Replay part: removed 2026-12-05 (the user).** In the engine, replay was neutral or slower than the immediate list on every card measured (a Pro B60 within the noise; Qwen4 -0.6 to -5 % on two Pro B60s and a Pro B50; a 35B -12 % on an older release), although `replay_probe` halved a launch's cost in isolation. The launches it saved were already overlapped with the GPU's work. So the submission layer has two forms: the immediate list, and Alchemist's batched lists (`ARC_BATCH`). `bench/replay_probe.cpp` stays, so a card can still be measured; replay comes back only where a card measures it faster than the immediate list ([tuning.md](tuning.md) section 9).
 
 **Several sequences at once** (the server's slots, `--bench-batch`). Their rows stack into one `GemmOp`: M = the sum of the rows of all sequences in the step. One GEMM or GEMV launch then serves every sequence, and the planner's shape classes (T = 1, 2-8, 9-255) pick the kernel by the total rows. Two sequences decoding one token each take `gemv_mt` with T = 2, not two `gemv` launches. Expert tiles already gather rows across tokens, and they gather across sequences the same way. Only the attention stays per sequence, since each has its own cache, and it runs as one launch over the sequences with their offsets. Each sequence's results are the same as when it runs alone only for exact strategies whose sums don't depend on the other rows. Every exact strategy is like that (a row's sums use only that row), so batching never changes a sequence's output.
 
@@ -983,7 +983,7 @@ Generation gets the same treatment as prompts: catalog strategies and fusion. Th
 - the gate + up GEMV (`gemv_gu`);
 - the head's GEMV.
 
-They're chosen by the shape classes (T = 1, 2-8, 9-16), with strategy strings, catalog entries per family and a fitted model. Their target is different from a prompt's: a GEMV is bound by memory, so its model and its budget measure the **share of the measured bandwidth** per weight type, not TOPS. The B70 reaches 88 % of its measured 590 GB/s on the 27B (xe2-tuning.md:871). The Arc 140T (a Core Ultra 9 285H) reaches ~84 % of its memory's on the 27B (#5, release 2026.11.18.07, site/results.html). Split-K over K stays approximate, as in section 4, unless its parts are added in K order.
+They're chosen by the shape classes (T = 1, 2-8, 9-16), with strategy strings, catalog entries per family and a fitted model. Their target is different from a prompt's: a GEMV is bound by memory, so its model and its budget measure the **share of the measured bandwidth** per weight type, not TOPS. The B70 reaches 88 % of its measured 590 GB/s on the 27B (tuning.md section 9). The Arc 140T (a Core Ultra 9 285H) reaches ~84 % of its memory's on the 27B (#5, release 2026.11.18.07, site/results.html). Split-K over K stays approximate, as in section 4, unless its parts are added in K order.
 
 **2. Generation fusions.** At one row the activations are tiny, but the KV cache, the partial sums and the launches aren't:
 - the norm + quantization in the GEMV's prologue, recomputed per work-group (way 5);
@@ -1232,7 +1232,7 @@ These are the fixes. Each is binding on every step below.
   - `tools/server_catalog.h`'s memory estimates;
   - the launcher tests (`launcher_switch_cases.tsv`, `test_launcher_*`);
   - `bench/gpu_sweep.*`, `kl_options.*`, `f33_sweep.ps1`;
-  - `docs/xe2-tuning.md`, USAGE.md (which carries the alias table, since packages ship it), `site/`;
+  - `docs/tuning.md`, USAGE.md (which carries the alias table, since packages ship it), `site/`;
   - `src/arc_switches.h` (both names listed during the alias release).
 - Switches the migration adds have fates too:
   - `ARC_GEMM_SHARED` (Phase 1's gate) is deleted at Phase 4;
@@ -1385,7 +1385,7 @@ code goes by GPU kind:
 | `zero/xe2/`, `engine_xe2.h` | every GPU kind's defaults and presets (Xe-LP to Xe-HPC, iGPUs without XMX included), and the XMX code | moved 2026-12-26, the folder is gone: `zero/gemm/switches.h`, `strategies/h8_wide.h`, `strategies/expert_x.h`; the defaults are in `kind_defaults.h` |
 | `zero/kernels/decode.cl` | the one-token GEMVs (`gemv`, `gemv_v`, `gemv_mt`, `gemv_mt_v`) and the W8 decodes (`decode_w8_*`, `h8r_decode`) | the GEMVs as the layer's GEMV strategies, the decodes as the weight loaders: each in a file named for it |
 | `zero/kernels/ops.cl` | the norms and their quantization, Whisper's layer norm and GELU (`wh_*`), DeltaNet's conv, gates and recurrence | prologues / epilogues (the norms), the encoder's file (Whisper's), the DeltaNet chain's file |
-| `docs/xe2-tuning.md` | every GPU kind's switches, measurements and defaults | one page per GPU kind's catalog, or a name for all of them |
+| `docs/tuning.md` | every GPU kind's switches, measurements and defaults | one page per GPU kind's catalog, or a name for all of them |
 
 The inventory (docs/gemm-inventory.md, table I) adds a row whenever another one is found.
 **The code shrinks visibly.** `ARC_GEMM_PLAN=1` prints the counts of routes, kernel files and switches. `docs/routes.md` keeps them per release, and they only go down: a change that adds a route without retiring one says why in its commit.

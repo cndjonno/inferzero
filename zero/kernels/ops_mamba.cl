@@ -119,13 +119,43 @@ __kernel void mamba_recur(__global const float* raw, int P, int dto, __global co
 #define MB_GV 512  // (values a group of the norm: 128, or a multiple of 256)
 #endif
 // y * silu(z), RMS-normed over each group of MB_GV values with the weights w, quantized (z: ssm_in's rows, its first
-// K columns). Each sub-group sums the squares of its superblock's whole group itself. grid (256, M), local (256, 1)
+// K columns). Groups of 512, 1024, 2048 or 4096 values: each sub-group gates its own superblock once and leaves its
+// lanes' squares in local memory, and a group's sum is added from them (2026-12-28; before, every sub-group gated its
+// whole group: the same sums in the same order, bit for bit). Other groups: each sub-group sums its whole group
+// itself. grid (256, M), local (256, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void mamba_norm_quant(__global const float* y, __global const float* z, int P, __global const float* w, int K,
                                int M, int T, float eps, __global char* aq, __global float* asc, __global ushort* absum,
                                int act32) {
   const int m = get_group_id(1), lane = get_sub_group_local_id();
   __global const float *yr = y + (size_t)m * K, *zr = z + (size_t)m * P;
+#if MB_GV == 512 || MB_GV == 1024 || MB_GV == 2048 || MB_GV == 4096
+  __local float part[16][16];
+  const int sg = get_sub_group_id(), sg0 = sg / (MB_GV / 256) * (MB_GV / 256);
+  for (int s0 = 0; s0 < K / 256; s0 += 16) {
+    const int s = s0 + sg, base = s * 256 + 16 * lane;
+    const bool in = s < K / 256, has = in && m < T;
+    float16 o = (float16)0.0f;
+    if (has) {
+      const float16 g = vload16(0, zr + base);
+      o = vload16(0, yr + base) * (g / (1.0f + exp(-g)));
+    }
+    part[sg][lane] = dot(o.lo.lo, o.lo.lo) + dot(o.lo.hi, o.lo.hi) + dot(o.hi.lo, o.hi.lo) + dot(o.hi.hi, o.hi.hi);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float v[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = 0.0f;
+    if (has) {
+      float ss = 0.0f;
+#pragma unroll
+      for (int q = 0; q < MB_GV / 256; ++q) ss += part[sg0 + q][lane];
+      ss = sub_group_reduce_add(ss);
+      vstore16(o * rsqrt(ss / (float)MB_GV + eps) * vload16(0, w + base), 0, v);
+    }
+    if (in) quant_store16(v, s, m, M, K, aq, asc, absum, act32);
+    barrier(CLK_LOCAL_MEM_FENCE);  // (before the next round writes part)
+  }
+#else
   for (int s = get_sub_group_id(); s < K / 256; s += get_num_sub_groups()) {
     float v[16];
     const int base = s * 256 + 16 * lane;
@@ -153,4 +183,5 @@ __kernel void mamba_norm_quant(__global const float* y, __global const float* z,
     }
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
   }
+#endif
 }

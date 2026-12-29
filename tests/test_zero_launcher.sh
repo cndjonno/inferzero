@@ -23,7 +23,14 @@ no_temp() { [ -z "$(find "$(dirname "$UNIT")" -name '.inferzero-*' 2>/dev/null)"
 
 # 1. a fresh unit is written, no temporary file left
 setup; install; rc=$?
-grep -q 'ExecStart="/usr/bin/serverz"' "$UNIT" && [ $rc -eq 0 ] && no_temp; ok $? "fresh unit"; teardown
+grep -q 'ExecStart="/usr/bin/serverz"' "$UNIT" && [ $rc -eq 0 ] && no_temp; ok $? "fresh unit"
+# (systemd itself accepts it, where its tool is installed and the program is there)
+if command -v systemd-analyze >/dev/null 2>&1; then
+  sed 's|"/usr/bin/serverz"|"/bin/true"|' "$UNIT" > "$T/inferzero-check.service"
+  v=$(systemd-analyze verify --user "$T/inferzero-check.service" 2>&1 | grep -F inferzero-check)
+  [ -z "$v" ]; ok $? "systemd reads the unit ($v)"
+fi
+teardown
 # 2. an existing unit is left unchanged, and the message names --replace-service
 setup; mkdir -p "$(dirname "$UNIT")"; printf 'private Pi unit\n' > "$UNIT"; install; rc=$?
 [ $rc -eq 1 ] && [ "$(cat "$UNIT")" = "private Pi unit" ] && [[ "$OUT" == *--replace-service* ]]; ok $? "existing unit unchanged"; teardown
@@ -78,7 +85,11 @@ nc=0 bad=0
 while IFS=$'\t' read -r words pc gpus drafting choices id expect; do
   [ "$words" = words ] && continue
   OPTC=()
-  if [ "$choices" != - ]; then IFS=',' read -r -a cs <<< "$choices"; for c in "${cs[@]}"; do OPTC[${c%%=*}]=${c#*=}; done; fi
+  SW_MODE=""  # (mode=fast among the choices: the start's mode)
+  if [ "$choices" != - ]; then
+    IFS=',' read -r -a cs <<< "$choices"
+    for c in "${cs[@]}"; do [ "${c%%=*}" = mode ] && SW_MODE=${c#*=} || OPTC[${c%%=*}]=${c#*=}; done
+  fi
   SW_WORDS=${words//;/ }; SW_PC=${pc//;/ }; [ "$pc" = - ] && SW_PC=""; SW_GPUS=$gpus; SW_DRAFTING=$drafting
   got=$(sw_reason "$id"); [ -z "$got" ] && got=-
   nc=$((nc + 1))

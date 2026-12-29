@@ -792,7 +792,9 @@
       }
       if (has_mtp && hlast_ && mtp_block_ && hp.hc) {
         // (done above: hlast_ holds the row's streams)
-      } else if (has_mtp && hlast_) {  // (as head() leaves it: the normed hidden state of the row; the drafters start there)
+      } else if (has_mtp && hlast_ && pp_last()) {
+        // (as head() leaves it: the normed hidden state of the row; the drafters start there. On the last stage alone:
+        //  a layer split loads a DFlash2 drafter on every stage, the output norm on the last one only)
         float eps = hp.eps;
         int E = hp.n_embd, M = Mp, TT = 1, r0 = q.row, wh = 1, a32 = 1;
         set_args(k_rmsnorm_, 0, x_, r0, out_norm_, E, M, TT, eps, aq_, asc_, absum_, hlast_, wh, a32);

@@ -440,7 +440,7 @@ Several GPUs and GPU tuning:
 ```
 
 What to run on a discrete Arc card (B580 / B570 / Pro B50 / B60 / B65 / B70, A770 / A750 / A580 / A380, a Data
-Center GPU Max): [docs/xe2-tuning.md](xe2-tuning.md).
+Center GPU Max): [docs/tuning.md](tuning.md).
 
 `--gpus N` (runz and serverz) splits the model over N GPUs (Qwen3.5 / 3.6 / 3.8 dense, the 35B-A3B, Flash Next,
 Qwen4, DeepSeek-V4.1, Inkling 2, Muse Glimmer, NemoChonk and Nemotron-H), and each reads 1/N of the weights per token:
