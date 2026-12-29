@@ -1718,7 +1718,6 @@ inline float q4ssb_dot_c4_reg(float2 sm, uint2 q, const float* xv) {
 #if defined(HC_UPAHEAD) && (!defined(HC_SHAPE) || defined(HC_F32) || defined(HC_BF16) || !defined(HC_UPN) || HC_RT != 1)
 #error "HC_UPAHEAD: one row, HC_SHAPE, HC_UPN, Q8 / Q8S"
 #endif
-#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hc_down1(__global const float* res, int r0, __global const float* w, int E, int HC, float eps,
                        __global const uchar* wd, int N, __global float* part, __global float* rinv HC_CMB_ARG) {
