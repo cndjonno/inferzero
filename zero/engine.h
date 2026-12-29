@@ -1387,9 +1387,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       media_pos(tokens + c0, T);
       const bool marks = progress && T >= mark_min && pp_first() && pp_last();
       struct SkipLast { bool& s; ~SkipLast() { s = false; } } skip_last{last_ffn_skip_};
-      last_ffn_skip_ = hp.hc && hp.moe && !hp.gemma && !hp.ds41 && !hp.inkling && c0 + T < n &&
-                       !mtp_block_ && !dfl_ && !dbg_rows && pp_first() && pp_last() &&
-                       batch_.empty();
+      last_ffn_skip_ = last_prompt_chunk_skip(c0 + T >= n);
       for (auto& L : layers_) {
         run_layer(L, T, Mp);
         const size_t ln = (size_t)(&L - layers_.data()) + 1;
@@ -1520,9 +1518,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       } else {
         for (int c = 0; c < nch; ++c) {
           const int Mp = enter(c);
-          last_ffn_skip_ = hp.hc && hp.moe && !hp.gemma && !hp.ds41 && !hp.inkling && li + 1 == layers_.size() &&
-                           c + 1 < nch && !mtp_block_ && !dfl_ && !dbg_rows && pp_first() && pp_last() &&
-                           batch_.empty();
+          last_ffn_skip_ = last_prompt_chunk_skip(c + 1 >= nch);
           run_layer(L, cur_T_, Mp);
           last_ffn_skip_ = false;
           ck.after_layer(L, c);
@@ -2511,6 +2507,12 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // (a prompt chunk before the last: the last layer's FFN / final combine write no state another chunk or the head
   //  reads; its attention ran and wrote the cache. Bit for bit the same final logits; skipped only on full stages)
   bool last_ffn_skip_ = false;
+  // (one place for both prompt orders and their guards: the last layer of a non-final chunk writes only its KV / QSA
+  //  cache; MTP, DFlash2, debug rows, batching, ARC_MOE_SEG and partial stages keep the full last layer)
+  bool last_prompt_chunk_skip(bool last_chunk) const {
+    return hp.hc && hp.moe && !hp.ds41 && !hp.inkling && !last_chunk && !mtp_block_ && !dfl_ && !dbg_rows &&
+           pp_first() && pp_last() && batch_.empty();
+  }
   // (the last layer of a skipped prompt chunk: its K/V and QSA pool / tail are written, but the attention itself and
   //  its output projection go to the discarded residual stream and are not run)
   bool attn_cache_only_ = false;
@@ -2544,7 +2546,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], T, Mp, act32_for(false), 0,
                L.il == hp.ple_layer ? -1 : 2 * L.il - 1, cmb0);
         if (dfl_) dfl_capture(L.il - 1, T, Mp, true);  // (quantized again for fc, aq_ unchanged: dfl_capture)
-        if (dfl_) dfl_capture(L.il - 1, T, Mp, true);  // (quantized again for fc: the same rows, aq_ unchanged)
         struct CacheOnly {
           bool& s;
           ~CacheOnly() { s = false; }
