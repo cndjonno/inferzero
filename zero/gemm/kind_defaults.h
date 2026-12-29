@@ -236,7 +236,6 @@ struct KindEntry {
   // took 205 / 215 -> 168 / 176 tok/s with halves (Qwen4 UD-IQ4_XS pp4096, A B B A, 2026-12-08): 8 here once a 140T
   // measures it faster (the A770 did not: GpuDefaults::moe_rg_whole). Not Xe-LP: tgllp spills with both forms
   int moe_rg_th = 16;
-  int moe_rg_ng = 1;  // down projection column groups per moe_rg work-group (ARC_MOE_RG_NG; 8 on Xe-LPG)
   // moe_rg on XMX (ARC_MOE_RG_XMX, expert_x.h; bit for bit, checked at each type's first use) and a
   // two-pass model's passes in one launch (ARC_MOE_RG_FOLD, zero/gemm/strategies/expert.h; bit for bit): on the B-series
   // since 2026-12-08 (the B60's numbers above: + XMX +4.5 % / +3.8 %, + FOLD a further +8.4 % / +7.2 % at 4K / 16K, both
@@ -426,6 +425,7 @@ struct GpuDefaults {
   bool w8min_tp_keep = false;
   bool moe_rg_kq = false;  // (KindEntry::moe_rg_kq)
   int moe_rg_th = 16;      // (KindEntry::moe_rg_th)
+  int moe_rg_ng = 1;       // down projection column groups per moe_rg work-group (ARC_MOE_RG_NG; 8 on Xe-LPG)
   bool moe_rg_whole = false;  // (the DP4a tile kept whole though the driver spills it, expert.h moe_rg_whole)
   int moe_rg_tm = 16;      // (KindEntry::moe_rg_tm)
   bool moe_rg_xmx = false, moe_rg_fold = false, hc_w8 = false, hc_upmix = false, hc_cnorm = false;  // (KindEntry's)
@@ -712,7 +712,6 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.w8min_tp_keep = e.lanes16;
   d.moe_rg_kq = e.moe_rg_kq;
   d.moe_rg_th = e.moe_rg_th;
-  d.moe_rg_ng = e.moe_rg_ng;
   d.moe_rg_tm = e.moe_rg_tm;
   d.moe_rg_xmx = e.moe_rg_xmx, d.moe_rg_fold = e.moe_rg_fold, d.hc_w8 = e.hc_w8, d.hc_upmix = e.hc_upmix;
   d.hc_upmix_tm = x8 ? 8 : 0;
