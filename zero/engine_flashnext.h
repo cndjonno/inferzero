@@ -852,7 +852,8 @@
 
  private:
   void ple_read_ahead(const int* tokens, int T) {
-    static const bool ahead_on = getenv("ARC_PLE_AHEAD") ? atoi(getenv("ARC_PLE_AHEAD")) != 0 : gemm_defaults().ple_ahead;
+    static const bool ahead_on =
+        getenv("ARC_PLE_AHEAD") ? atoi(getenv("ARC_PLE_AHEAD")) != 0 : gemm_defaults().ple_ahead;
     if (!has_ple() || T <= 0) return;
     if (!ahead_on || !batch_.empty() || (size_t)T * hp.n_embd > ple_host2_.size()) {
       try {
