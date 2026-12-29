@@ -1162,7 +1162,7 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
       barrier(CLK_LOCAL_MEM_FENCE);
       uint rb = 256, rn = 0;
       for (int b = lid; b < nv; b += 256) {
-        const uint u = su[b];
+        const uint u = QSA_SU(b);
         if ((u & pmask) != prefix) continue;
         const uint bin = (u >> shift) & (uint)mask;
         if (bin != rb) {
@@ -1268,7 +1268,7 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
       const int j = b - b0;
       if (all) g |= 1u << j;
       else {
-        const uint u = su[b];
+        const uint u = QSA_SU(b);
         if (u > prefix) g |= 1u << j;
         else if (u == prefix) e |= 1u << j;
       }

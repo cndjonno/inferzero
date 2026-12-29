@@ -320,7 +320,7 @@
     if (!(e >= 0 ? e != 0 : gemm_defaults().qsa_slm) || !plan_dev_) return 0;
     static const uint32_t slm = zrt::slm_bytes(plan_dev_->dev);
     const int n = (std::max(nv, 1) + 2047) / 2048 * 2048;
-    return (uint64_t)n * 4 + 2048 <= slm ? n : 0;
+    return (uint64_t)n * 4 + (qsa_r11() ? 9216 : 2048) <= slm ? n : 0;
   }
   // qsa_select over many work-groups (ops_flashnext.cl qsa_par_hist / qsa_par_mask, the same mask) for a 1-8 token
   // pass whose rows see at least this many blocks, where no list of seen tiles is written: the kind's
@@ -350,9 +350,8 @@
     return true;
   }
   bool qsa_r11() const {
-    static const int e = getenv("ARC_QSA_R11") ? (atoi(getenv("ARC_QSA_R11")) != 0 ? 1 : 0)
-                                      : (zrt::integrated() ? 1 : 0);
-    return e == 1;
+    static const int e = getenv("ARC_QSA_R11") ? (atoi(getenv("ARC_QSA_R11")) != 0 ? 1 : 0) : -1;
+    return e >= 0 ? e == 1 : gemm_defaults().qsa_r11;
   }
   cl_mem qsa_kp(const Layer& L) const { return L.ix_kp ? L.ix_kp : L.ix_kb ? L.ix_kb : L.ix_kn; }
   // every QSA layer's tail as after the verification pass's first `rows` rows at position p0: from the tail before the
@@ -473,7 +472,9 @@
         if (qsa_listed_ || T > 8 || !qsa_select_par(defs, R, lds, rr, p0, nt, qmw, QR)) {
           // (the scores in local memory, sized for the last row's blocks: QSA_SLMN, qsa_slm_words)
           const int slmn = qsa_slm_words((p0 + rr + R) / QR);
-          const std::string sdefs = defs + (qsa_listed_ ? " -DQSA_LIST" : "") + (qsa_r11() ? " -DQSA_R11" : qsa_scan() ? " -DQSA_SCAN" : "") +
+          const bool r11 = qsa_r11() && (qmw + 255) / 256 <= 8;
+          const std::string sdefs = defs + (qsa_listed_ ? " -DQSA_LIST" : "") +
+                                    (r11 ? " -DQSA_R11" : qsa_scan() ? " -DQSA_SCAN" : "") +
                                     (slmn ? " -DQSA_SLMN=" + std::to_string(slmn) : std::string());
           cl_kernel k = kernel("ops", sdefs, "qsa_select");
           set_args(k, 0, qsa_sc_, lds, rr, p0, nt, qsa_mask_, qmw);
