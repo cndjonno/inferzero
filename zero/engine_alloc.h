@@ -28,7 +28,7 @@
         ple_sv_ = buf((size_t)(1 + kMaxDrafts) * hp.hce() * 4);
         ple_host_.resize(M * hp.n_embd);
         static const bool ple_ahead_alloc =
-            getenv("ARC_PLE_AHEAD") ? atoi(getenv("ARC_PLE_AHEAD")) != 0 : zrt::integrated();
+            getenv("ARC_PLE_AHEAD") ? atoi(getenv("ARC_PLE_AHEAD")) != 0 : gemm_defaults().ple_ahead;
         if (ple_ahead_alloc) ple_host2_.resize(M * hp.n_embd);
         if (!opt.dry) {  // the PLE conv history inside the PLE layer's recurrent state (see conv_bytes)
           cl_buffer_region r{ple_hist_off(), (size_t)ple_hist() * hp.hce() * 4};

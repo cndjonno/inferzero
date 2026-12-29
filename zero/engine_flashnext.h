@@ -730,13 +730,25 @@
     if (r0 == 0 && ple_ahead_valid_ && ple_ahead_T_ == T && ple_ahead_p0_ == p0 && ple_ahead_p1_ == p1 &&
         (int)ple_ahead_ids_.size() == T &&
         std::equal(ple_ahead_ids_.begin(), ple_ahead_ids_.end(), tokens)) {
-      if (ple_ahead_.valid()) ple_ahead_.wait();
-      std::swap(ple_host_, ple_host2_);
+      bool ok = true;
+      if (ple_ahead_.valid()) {
+        try {
+          ple_ahead_.get();
+        } catch (const std::exception& e) {
+          ok = false;
+          zlog::eprintf("inferzero: ARC_PLE_AHEAD worker failed (%s): reading the rows normally\n", e.what());
+        }
+      }
       ple_ahead_valid_ = false;
-      return;
+      if (ok) {
+        std::swap(ple_host_, ple_host2_);
+        return;
+      }
     }
     if (ple_ahead_valid_) {  // (a different chunk: drop the ahead rows)
-      if (ple_ahead_.valid()) ple_ahead_.wait();
+      if (ple_ahead_.valid()) {
+        try { ple_ahead_.get(); } catch (const std::exception&) {}
+      }
       ple_ahead_valid_ = false;
     }
     ple_fill_rows(tokens, T, p0, p1, &ple_host_[(size_t)r0 * hp.n_embd]);
@@ -840,7 +852,7 @@
 
  private:
   void ple_read_ahead(const int* tokens, int T) {
-    static const bool ahead_on = getenv("ARC_PLE_AHEAD") ? atoi(getenv("ARC_PLE_AHEAD")) != 0 : zrt::integrated();
+    static const bool ahead_on = getenv("ARC_PLE_AHEAD") ? atoi(getenv("ARC_PLE_AHEAD")) != 0 : gemm_defaults().ple_ahead;
     if (!has_ple() || T <= 0) return;
     if (!ahead_on || !batch_.empty() || (size_t)T * hp.n_embd > ple_host2_.size()) {
       try {
@@ -851,7 +863,9 @@
       }
       return;
     }
-    if (ple_ahead_valid_ && ple_ahead_.valid()) ple_ahead_.wait();
+    if (ple_ahead_valid_ && ple_ahead_.valid()) {
+      try { ple_ahead_.get(); } catch (const std::exception&) {}
+    }
     std::vector<int> tk(tokens - 2, tokens + T);
     ple_ahead_T_ = T, ple_ahead_p0_ = tk[1], ple_ahead_p1_ = tk[0];
     ple_ahead_ids_.assign(tokens, tokens + T);

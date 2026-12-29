@@ -511,6 +511,7 @@ struct GpuDefaults {
   //  ARC_XHOST=2, twice, a full restart between; Linux on the same card 0 hangs (#125, 2026-12-22). =2 by hand still
   //  runs it)
   bool xhost_auto_off = false;
+  bool ple_ahead = false;  // next prompt chunk's PLE rows pre-decoded on a worker (ARC_PLE_AHEAD; 8 on Xe-LPG)
   int moe_gemm_q8 = 0;                          // (KindEntry's)
   bool vit_attn_grf128 = true;  // (vit_attn_x in 128 registers at 16 lanes and heads of 64: defaults_for)
   // a two-pass model's long chunks' gate / up through decode + GEMM (expert.h q2gemm): Xe-LPG and
@@ -705,6 +706,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
                  : d.gemv_rules && e.t1_by_type > 0 && threads > 0 && threads <= e.t1_by_type ? 1 : 0;
   d.grf128 = e.lanes16;
   d.tile_tm = e.tile_tm, d.tile_cg = e.tile_cg, d.tile_split_sb = e.tile_split_sb, d.tile_rgroup = e.tile_rgroup;
+  d.ple_ahead = e.ple_ahead;
   d.tile_wgy_max = e.tile_wgy_max;
   d.moe_gr_gu = e.moe_gr_gu, d.moe_gr_dn = e.moe_gr_dn, d.moe_cg = e.moe_cg;
   d.moe_grf128 = e.moe_grf128 && dpas;
@@ -1017,6 +1019,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  hc_down (its own 128-register form) keep 16. The 140T preset's forms (Qwen dense) keep theirs; the other kinds
   //  until measured)
   d.tile_tm_act32 = k == Kind::XeLPGPlus ? 32 : 0;
+  d.ple_ahead = k == Kind::XeLPG;
 
   // (2026-12-20, bit for bit: a verification pass's GDN gates fused, no copies back. Alchemist: lact-lab's A770s
   //  (#223, Windows, ARC_BATCH=64), generation with MTP +15 to +31 % (Qwen3.5 9B code 77.3 -> 91.7 tok/s, the 27B

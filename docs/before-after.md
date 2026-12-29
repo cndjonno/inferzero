@@ -2564,6 +2564,7 @@ That property is what every speed change is held to:
   memory: none.
 
 - **2026-12-27, Qwen4 prompt: next-chunk PLE rows pre-decoded on a worker, opt-in (`ARC_PLE_AHEAD` on integrated GPUs (`=0` off); `zero/engine_flashnext.h`,
+- Second host buffer: `max_chunk * n_embd * 4` bytes (Qwen4 at chunk 4096: 32 MiB; chunk 8192: 64 MiB), shared system RAM.
   `zero/engine_alloc.h`).** A double host buffer takes the next chunk's hashed, read and dequantized n-gram rows
   while the GPU runs the current chunk; the next chunk swaps buffers on exact token/context/T match, else waits and
   drops. Bit-identical (`f626211b…`, Qwen4 GSQ-RCO + ngram 16k prompt). A/B/B/A: `PLE rows` host time 1.99 / 1.47 ->
