@@ -970,8 +970,15 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     const int th = moe_rg_th();
     const std::string th_defs =
         th != 16 || (xdefs.empty() && moe_rg_whole()) ? " -DRG_TH=" + std::to_string(th) : std::string();
-    static const int rg_ng_down = getenv("ARC_MOE_RG_NG") ? std::max(1, atoi(getenv("ARC_MOE_RG_NG")))
-                                             : (zrt::integrated() && !cl_.sg8 ? 8 : 1);
+    static const int rg_ng_env = [] {
+      const char* s = getenv("ARC_MOE_RG_NG");
+      if (!s) return -1;
+      const int v = atoi(s);
+      if (v == 1 || v == 2 || v == 4 || v == 8) return v;
+      zlog::eprintf("inferzero: ARC_MOE_RG_NG=%s not supported (1, 2, 4 or 8): the kind's default\n", s);
+      return -1;
+    }();
+    const int rg_ng_down = rg_ng_env > 0 ? rg_ng_env : gemm_defaults().moe_rg_ng;
     const int rg_ng = i == 2 && !cl_.sg8 && E % (16 * rg_ng_down) == 0 ? rg_ng_down : 1;
     const std::string ng_defs = rg_ng > 1 ? " -DRG_NG=" + std::to_string(rg_ng) : std::string();
     const std::string rg_defs = "-DMOE_RG -DQT=" + std::to_string(L.ex_type[i]) + xd + imul +

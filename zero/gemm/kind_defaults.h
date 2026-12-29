@@ -236,6 +236,7 @@ struct KindEntry {
   // took 205 / 215 -> 168 / 176 tok/s with halves (Qwen4 UD-IQ4_XS pp4096, A B B A, 2026-12-08): 8 here once a 140T
   // measures it faster (the A770 did not: GpuDefaults::moe_rg_whole). Not Xe-LP: tgllp spills with both forms
   int moe_rg_th = 16;
+  int moe_rg_ng = 1;  // down projection column groups per moe_rg work-group (ARC_MOE_RG_NG; 8 on Xe-LPG)
   // moe_rg on XMX (ARC_MOE_RG_XMX, expert_x.h; bit for bit, checked at each type's first use) and a
   // two-pass model's passes in one launch (ARC_MOE_RG_FOLD, zero/gemm/strategies/expert.h; bit for bit): on the B-series
   // since 2026-12-08 (the B60's numbers above: + XMX +4.5 % / +3.8 %, + FOLD a further +8.4 % / +7.2 % at 4K / 16K, both
@@ -711,6 +712,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.w8min_tp_keep = e.lanes16;
   d.moe_rg_kq = e.moe_rg_kq;
   d.moe_rg_th = e.moe_rg_th;
+  d.moe_rg_ng = e.moe_rg_ng;
   d.moe_rg_tm = e.moe_rg_tm;
   d.moe_rg_xmx = e.moe_rg_xmx, d.moe_rg_fold = e.moe_rg_fold, d.hc_w8 = e.hc_w8, d.hc_upmix = e.hc_upmix;
   d.hc_upmix_tm = x8 ? 8 : 0;
@@ -767,6 +769,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  whose rows use fewer experts, so fewer were decoded. The same results bit for bit but for Q2_K / Q4_K /
   //  Q5_K parts, which the GEMM requantizes and moe_rg reads as they are. Not measured on other kinds)
   if (k == Kind::XeLPG) d.moe_rg_max = 2048;
+  d.moe_rg_ng = k == Kind::XeLPG ? 8 : 1;
   // (the DP4a tile whole although the driver spills it, 2026-12-25: the box's 245K iGPU, Linux 26.44, spills 224 bytes
   //  a thread in IQ4_XS's form; whole against halves, A B B A, bit for bit: Qwen3.6 35B UD-IQ4_XS pp512 296 -> 329,
   //  pp1024 326 -> 370 tok/s; Qwen4 UD-IQ4_XS precise int8 pp512 113 -> 138, pp1024 119 -> 149, fast pp1024 225 -> 277.
