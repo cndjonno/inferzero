@@ -349,6 +349,12 @@
     run("qsa_select", k, 2, gws, lws);
     return true;
   }
+  // qsa_select's 3-pass 11/11/10 radix and one-pass mask (ARC_QSA_R11, opt-in; bit for bit)
+  bool qsa_r11() const {
+    static const int e = getenv("ARC_QSA_R11") ? (atoi(getenv("ARC_QSA_R11")) != 0 ? 1 : 0)
+                                      : (zrt::integrated() ? 1 : 0);
+    return e == 1;
+  }
   cl_mem qsa_kp(const Layer& L) const { return L.ix_kp ? L.ix_kp : L.ix_kb ? L.ix_kb : L.ix_kn; }
   // every QSA layer's tail as after the verification pass's first `rows` rows at position p0: from the tail before the
   // pass (restored by the caller) and the pass's own indexer rows (L.ixsv), the kernel the pass ran. Flash Next's
@@ -432,12 +438,13 @@
       set_args(k, 0, ixo, ld, p0, L.ix_qn, eps, ts, nr, qsa_qx_, rs, rp, ur, sect, tt, L.qtail);
       size_t gws[2] = {(size_t)16 * (H + 1), (size_t)T}, lws[2] = {16, 1};
       run("qsa", k, 2, gws, lws);
-    } else {
+    } else if (!attn_cache_only_) {
       cl_kernel k = kernel("ops", defs, "qsa_q");
       set_args(k, 0, ixo, ld, p0, L.ix_qn, eps, ts, nr, qsa_qx_, rs, rp, ur, sect);
       size_t gws[2] = {(size_t)16 * H, (size_t)T}, lws[2] = {16, 1};
       run("qsa", k, 2, gws, lws);
     }
+    if (attn_cache_only_) return false;
     int lds = b1, qmw = qsa_mask_words(ctx), nt = ntop;
     for (int r0 = 0; r0 < T; r0 += 256) {
       const int R = std::min(256, T - r0);
@@ -446,20 +453,21 @@
       //  one row per work-group. Flash Next 32K prompt: qsa_score 13.8 -> 2.4 s, 131-146 -> 153-154 tok/s, the same
       //  logits)
       static const int qrt_env = getenv("ARC_QSA_RT") ? std::max(1, atoi(getenv("ARC_QSA_RT"))) : 8;
+      static const bool qrt_set = getenv("ARC_QSA_RT") != nullptr;
       // (its local q block, qrt x heads x 128 floats, within 32 KB: Xe-LPG has 64 KB of local memory in all)
-      const int qrt = std::min(qrt_env, std::max(1, 32768 / (H * hp.qsa_dim * 4)));
-      if (qrt > 1) {
+      const int qrt_cap = std::min(qrt_env, std::max(1, 32768 / (H * hp.qsa_dim * 4)));
+      // (2026-12-27: at most R rows a work-group, not the compile-time QRT: a one-token decode (R=1) ran the QRT=8
+      //  form and did eight rows' dots a block; QRT=1 (qsa_score) does the same row sums in the same order, bit for
+      //  bit. ARC_QSA_RT=8 still forces the old form for A/B)
+      const int qrt = qrt_set ? qrt_cap : std::min(qrt_cap, R);
+      // (qsa_score_rt at QRT=1 too: it reads the pooled key once for all QH heads (the old qsa_score read it once a
+      //  head, 4x the bytes); the row's sums in the same order: bit-identical)
+      {
         cl_kernel k = kernel("ops", defs + " -DQRT=" + std::to_string(qrt), "qsa_score_rt");
         int RR = R;
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, RR, qsa_sc_, lds);
         if (hw) set_args(k, 7, hw);
         size_t gws[2] = {(size_t)(lds + 63) / 64 * 64, (size_t)(R + qrt - 1) / qrt}, lws[2] = {64, 1};
-        run("qsa_score", k, 2, gws, lws);
-      } else {
-        cl_kernel k = kernel("ops", defs, "qsa_score");
-        set_args(k, 0, qsa_qx_, L.pk, rr, p0, qsa_sc_, lds);
-        if (hw) set_args(k, 6, hw);
-        size_t gws[2] = {(size_t)(lds + 63) / 64 * 64, (size_t)R}, lws[2] = {64, 1};
         run("qsa_score", k, 2, gws, lws);
       }
       {
@@ -468,7 +476,7 @@
         if (qsa_listed_ || T > 8 || !qsa_select_par(defs, R, lds, rr, p0, nt, qmw, QR)) {
           // (the scores in local memory, sized for the last row's blocks: QSA_SLMN, qsa_slm_words)
           const int slmn = qsa_slm_words((p0 + rr + R) / QR);
-          const std::string sdefs = defs + (qsa_listed_ ? " -DQSA_LIST" : "") + (qsa_scan() ? " -DQSA_SCAN" : "") +
+          const std::string sdefs = defs + (qsa_listed_ ? " -DQSA_LIST" : "") + (qsa_r11() ? " -DQSA_R11" : qsa_scan() ? " -DQSA_SCAN" : "") +
                                     (slmn ? " -DQSA_SLMN=" + std::to_string(slmn) : std::string());
           cl_kernel k = kernel("ops", sdefs, "qsa_select");
           set_args(k, 0, qsa_sc_, lds, rr, p0, nt, qsa_mask_, qmw);
@@ -945,6 +953,7 @@
     }
     const bool qsa = batch_.empty() && L.qr > 0 && qsa_prepare(L, T, Mp, a_in);
     if (kv_only_) return;  // (the MTP block's upkeep, zero/engine_drafters.h: nothing reads its output)
+    if (attn_cache_only_) return;
     // (the route and its values: the attention plan, zero/gemm/strategies/attn.h; the same order as before: the float
     //  attention, the sparse masks, up to 8 rows, attn_ps past its start, attn_fx where built, attn_q8)
     gemm::AttnRoute ar = batch_.empty() ? attn_route(qsa, T, pos) : gemm::AttnRoute::Dec;

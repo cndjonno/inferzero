@@ -100,8 +100,13 @@
     } else {
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
       mroute_.armed = false;
-      linear("gemm_gate_sh", L.gate_sh, Mp, big_, 2 * Fs, 0, 0, true);
-      linear("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
+      // (ARC_GEMV_GU=1: shared expert gate / up as one GEMV launch when the layer has no stacked rgu view; the
+      //  same rows and sums, bit for bit; linear_gu falls back to the two launches where the form does not apply)
+      if (Fs > 0 && linear_gu(L.gate_sh, L.up_sh, Mp, big_, 2 * Fs, true, false)) {
+      } else {
+        linear("gemm_gate_sh", L.gate_sh, Mp, big_, 2 * Fs, 0, 0, true);
+        linear("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
+      }
     }
     lg_rt.reset();  // (the router's group, above)
     if (gc_rl_) gc_route_set(rl, T, ldl);  // (tools/gemm_check.cpp: routings of its own, zero/gemm_check.h; null otherwise)

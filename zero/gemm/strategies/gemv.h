@@ -257,10 +257,15 @@ bool gemv_mt_grf256() const {
 
 // gemv_v / gemv_mt_v (zero/kernels/decode.cl: weights loaded straight into registers, bit-identical to gemv): for IQ4_XS,
 // whose codebook decoding made gemv compute-bound, and Q6_K output heads; other types are as fast or faster in gemv.
-static bool gemv_v_ok(const GpuWeight& w) {
+bool gemv_v_ok(const GpuWeight& w) const {
   // (measured per type with bench/gemv_bench on the regrouped GPU forms; IQ3_S stays faster in gemv)
+  // (Q8_0 on Xe-LPG only, one token: the vector decoder reads its blocks straight into registers; on the 125H a
+  //  Qwen4 token's Q8_0 dense GEMVs and Inkling's ink_ctrl_down read faster. The 2-8 row gemv_mt_v keeps gemv for
+  //  Q8_0: the Qwen3.6 MTP verification pass was 82.8 -> 321 ms a pass through it; bit-identical, in before-after)
   return (w.type == GGML_IQ4_XS || w.type == GGML_Q4_0 || w.type == GGML_IQ3_XXS || w.type == GGML_IQ2_XXS ||
-                  w.type == GGML_IQ2_XS || w.type == GGML_IQ2_S || w.type == GGML_IQ1_M || w.type == GGML_IQ1_S || w.type == GGML_Q6_K);
+                  w.type == GGML_IQ2_XS || w.type == GGML_IQ2_S || w.type == GGML_IQ1_M || w.type == GGML_IQ1_S ||
+                  w.type == GGML_Q6_K ||
+                  (w.type == GGML_Q8_0 && gemm_kind() == gemm::Kind::XeLPG));
   // (Q6_K: every matrix, not only output heads: 27B MTP block FFN 63-67 -> 71-77 GB/s, attn_output 0.41 -> 0.34 ms,
   //  eh_proj 0.78 -> 0.61 ms; tiny matrices equal; 16 Oct)
 }
@@ -275,9 +280,19 @@ int gemv_v_rows(const GpuWeight& w) const {
   // (a Data Center GPU Max: one row, as ARC_GVROWS=1; see xehpc_on in zero/gemm/switches.h)
   static const bool gv_set = getenv("ARC_GVROWS") != nullptr;  // (once: this runs at every GEMV launch)
   const int force = force_env ? force_env : !gv_set && xehpc_on() ? 1 : 0;
+  // (Xe-LPG two-pass: Q5_K's small matrices (N <= 4,096) at 4 rows a sub-group; bit-identical; Gemma 4 12B
+  //  UD-Q5_K_XL: gemm_q 156.3 -> 144.1 ms, gemm_o 160.9 -> 134.1, gemm_k 68.7 -> 60.8 vs rows 1.)
+  if (q2mm_ && gemm_kind() == gemm::Kind::XeLPG && w.type == GGML_Q5_K && w.N <= 4096 && !gv_set) return 4;
   // (a per-type rule tuned on single matrices repeated in bench/gemv_bench, e.g. IQ4_XS one row, IQ3_XXS four,
   // was no faster in the model, where each matrix streams once: 4.68 / 4.67 / 4.79 vs 4.68 / 4.51 / 4.65 tok/s)
   if (force && force <= w.N) return force;
+  // (Xe-LPG, 2026-12-26: Q6_K matrices of 256..1,024 rows at 2 rows a sub-group, 1,024..4,096 at 4, not the output
+  //  head: Qwen3.6 shared gate / up 28.1 / 26.8 -> 24.3 / 23.7 ms (-12.6 %), shared down 19.8 -> 13.9 ms, ssm_out
+  //  52.5 -> 50.3, generation 20.1 -> 20.6 tok/s A B B A; Gemma 4 attn_v slightly faster; bit for bit.)
+  if (!gv_set && gemm_kind() == gemm::Kind::XeLPG && w.type == GGML_Q6_K && &w != &lm_head_) {
+    if (w.N >= 1024 && w.N <= 4096) return 4;
+    if (w.N >= 256 && w.N < 1024) return 2;
+  }
   // codebook types (IQ1 / IQ2 / IQ3_XXS) 4 rows where the others take 2: 27B (mostly these types in the FFN) 181.8 ->
   // 179.2 ms a token, every one of 4 alternated runs (2026-11-04; bench/gemv_bench IQ2_XS gate 62.9 -> 69.1 GB/s);
   // bit-identical (a row's sums are the same, only which sub-group computes it changes). ARC_GV4=0: 2 as before
@@ -304,8 +319,16 @@ int gemv1_rows(const GpuWeight& w, bool& vk) const {
   //  ARC_GV_K4=0: off; =1, a test: every Q4_K / Q5_K matrix, gemv_v's own rows (every GPU))
   static const int gv_k4 = getenv("ARC_GV_K4") ? atoi(getenv("ARC_GV_K4")) : -1;
   bool k4_rule = false;
-  if (!q2mm_ && &w != &lm_head_ && (w.type == GGML_Q4_K || w.type == GGML_Q5_K)) {
-    if (gv_k4 == 1) vk = true;
+  // (Xe-LPG two-pass mode (Gemma 4 / Qwen3 dense), 2026-12-26: Q5_K matrices through gemv_v even with Q2F,
+  //  bit-identical; Gemma 4 12B UD-Q5_K_XL short prompt: gemm_o 160.9 -> 127.6 ms, gemm_q 156.3 -> 137.4,
+  //  gemm_k 68.7 -> 57.1, gate/up 393.8/393.3 -> 382.6/381.7 (tall Q5_K rows 2); generation 7.32 -> 7.59 tok/s.
+  //  ARC_GV_K4=0 turns it off.)
+  const bool q5k_2p = q2mm_ && gemm_kind() == gemm::Kind::XeLPG && w.type == GGML_Q5_K;
+  if ((!q2mm_ || q5k_2p) && &w != &lm_head_ && (w.type == GGML_Q4_K || w.type == GGML_Q5_K)) {
+    if (gv_k4 == 1 || (q5k_2p && gv_k4 != 0)) {
+      vk = true;
+      k4_rule = q5k_2p && gv_k4 != 0 && w.N >= 8192 && w.N >= 2 * w.K;
+    }
     else if (gv_k4 < 0 && w.type == GGML_Q5_K && w.N >= 8192 && w.N >= 2 * w.K && zrt::integrated() && !cl_.xmx)
       vk = k4_rule = true;
   }
@@ -350,11 +373,14 @@ int gemv1_rows(const GpuWeight& w, bool& vk) const {
 // One token: the FFN's gate and up GEMVs in one launch (decode.cl -DGU2, QUEUE 33.5): rows [0, F) of gate and
 // [0, F) of up at C + F, each row computed by the kernel, grows and register file of its own launch, bit for bit;
 // one launch of 2F rows instead of two of F (a B60's 27B: 4,096 FFN launches of ~135 us per 32 steps). Off by
-// default until measured: ARC_GEMV_GU=1. false: not taken (two launches as before)
+// default on dense models (the laptop's 27B was slower); on Xe-LPG MoE models the shared-expert gate / up call takes it
+// (the 125H Qwen3.6 35B: shared gate / up 70.4-75.1 -> 61.4-61.5 ms per 32 steps, bit-identical); ARC_GEMV_GU=1 / =0
+// forces it either way. false: not taken (two launches as before)
 bool gemv_gu(const GpuWeight& g, const GpuWeight& u, int Mp, cl_mem C,
              const std::source_location plan_loc = std::source_location::current()) {
   const PlanScope plan_scope(this, &g, plan_loc);  // (ARC_GEMM_PLAN=1: the gate's weight stands for both)
-  static const bool on = getenv("ARC_GEMV_GU") && atoi(getenv("ARC_GEMV_GU")) != 0;
+  static const int env = getenv("ARC_GEMV_GU") ? (atoi(getenv("ARC_GEMV_GU")) != 0 ? 1 : 0) : -1;
+  const bool on = env >= 0 ? env != 0 : (hp.moe && gemm_kind() == gemm::Kind::XeLPG);
   if (!on || cur_T_ != 1 || q2mm_ || !g.raw || !u.raw || g.type != u.type || g.N != u.N || g.K != u.K ||
       &g == &lm_head_ || &u == &lm_head_)
     return false;
@@ -617,7 +643,8 @@ void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
   // (Qwen3-ASR's Q8_0 in two-pass mode, 2-4 rows (batched parts): gemv_mt_v, both passes over one read of the weights
   //  (gemv_mt takes -DQ2F with ARC_GEMV_MT_Q2F). Tiled IQ3_S, ARC_IQ3S_TILE: gemv_mt with the IQ3T decode;
   //  gemv_mt_v reads one superblock a lane)
-  m.vk = gemv_v_ok(w) || (w.type == GGML_IQ3_S && !w.iq3t) || (hp.qwen3 && w.type == GGML_Q8_0 && q2_fuse_ && acc <= 1);
+  m.vk = (gemv_v_ok(w) && w.type != GGML_Q8_0) || (w.type == GGML_IQ3_S && !w.iq3t) ||
+         (hp.qwen3 && w.type == GGML_Q8_0 && q2_fuse_ && acc <= 1);
   int gr = m.vk ? gemv_v_rows(w) : w.N <= 4096 ? 1 : w.N <= 8192 ? 2 : 4;
   // Below 6 tokens (MTP verification of prose: 2-3 rows) 4 rows per sub-group for the codebook types and for long rows
   // (K >= 8192, the FFN down projection), Q4_K / IQ4_XS short rows 2: 27B, bench/gemv_bench, 3 tokens: gate IQ3_XXS

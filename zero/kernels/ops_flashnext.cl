@@ -1133,7 +1133,14 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
                          ) {
   const int i = get_group_id(1), m = r0 + i, lid = get_local_id(0), nv = (pos0 + m + 1) / QR;
   __global const uint* su = (__global const uint*)(sc + (size_t)i * lds);
+// -DQSA_R11 (ARC_QSA_R11, bit for bit): three radix passes over 11 / 11 / 10 bits (bins 2048 / 2048 / 1024) and one
+// score pass that keeps each thread's greater-than / equal bit words in registers for the mask, instead of four 8-bit
+// passes and two mask score passes; the same mask
+#ifdef QSA_R11
+  __local uint hist[2048];
+#else
   __local uint hist[256];
+#endif
   __local uint sel[2];  // prefix, rank left
   uint prefix = 0, pmask = 0, k = (uint)ntop;
   const bool all = nv <= ntop;
@@ -1144,6 +1151,54 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
     barrier(CLK_LOCAL_MEM_FENCE);
   }
 #endif
+#ifdef QSA_R11
+  if (!all) {
+    // three radix passes over 11 / 11 / 10 bits (all 32 bits, bins 2048 / 2048 / 1024): one score pass fewer
+    // and fewer barriers than the four 8-bit passes; identical counts, bin and rank
+    const int psh[3] = {21, 10, 0}, pwd[3] = {11, 11, 10};
+    for (int pass = 0; pass < 3; ++pass) {
+      const int shift = psh[pass], bins = 1 << pwd[pass], mask = bins - 1;
+      for (int b = lid; b < bins; b += 256) hist[b] = 0;
+      barrier(CLK_LOCAL_MEM_FENCE);
+      uint rb = 256, rn = 0;
+      for (int b = lid; b < nv; b += 256) {
+        const uint u = su[b];
+        if ((u & pmask) != prefix) continue;
+        const uint bin = (u >> shift) & (uint)mask;
+        if (bin != rb) {
+          if (rn) atomic_add(&hist[rb], rn);
+          rb = bin, rn = 0;
+        }
+        ++rn;
+      }
+      if (rn) atomic_add(&hist[rb], rn);
+      barrier(CLK_LOCAL_MEM_FENCE);
+      const int per = bins / 256;
+      uint tot = 0;
+      for (int j = 0; j < per; ++j) tot += hist[bins - 1 - (lid * per + j)];
+      const uint incl = work_group_scan_inclusive_add(tot), excl = incl - tot;
+      if (excl < k && (incl >= k || lid == 255)) {
+        const uint kr = k - excl;
+        uint cum = 0;
+        for (int j = 0; j < per; ++j) {
+          const int bin = bins - 1 - (lid * per + j);
+          const uint c = hist[bin];
+          if (cum + c >= kr) {
+            sel[0] = prefix | ((uint)bin << shift);
+            sel[1] = kr - cum;
+            break;
+          }
+          cum += c;
+        }
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      prefix = sel[0];
+      k = sel[1];
+      pmask |= (uint)mask << shift;
+      barrier(CLK_LOCAL_MEM_FENCE);
+    }
+  }
+#else
   if (!all)
     for (int shift = 24; shift >= 0; shift -= 8) {
       hist[lid] = 0;
@@ -1198,12 +1253,35 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
       pmask |= 255u << shift;
       barrier(CLK_LOCAL_MEM_FENCE);
     }
+#endif
   // prefix = the ntop-th largest score; k = how many of the scores equal to it are taken (the lowest blocks)
   const int nw = (nv + 31) / 32, per = (nw + 255) / 256, w0 = lid * per, w1 = min(nw, w0 + per);
+#ifdef QSA_R11
+  // (one score pass: the greater-than and equal bits of each thread's words are kept in registers, then the equal
+  //  bits take the rank left from the work-group scan of their popcounts, in block order; the same mask)
+  uint gtw[QSA_LW], eqw[QSA_LW], eq = 0;
+  for (int jw = 0; jw < w1 - w0; ++jw) {
+    const int w = w0 + jw;
+    const int b0 = w * 32, b1 = min(nv, b0 + 32);
+    uint g = 0, e = 0;
+    for (int b = b0; b < b1; ++b) {
+      const int j = b - b0;
+      if (all) g |= 1u << j;
+      else {
+        const uint u = su[b];
+        if (u > prefix) g |= 1u << j;
+        else if (u == prefix) e |= 1u << j;
+      }
+    }
+    gtw[jw] = g, eqw[jw] = e, eq += popcount(e);
+  }
+  uint before = work_group_scan_exclusive_add(eq);
+#else
   uint eq = 0;
   if (!all)
     for (int b = w0 * 32; b < min(nv, w1 * 32); ++b) eq += QSA_SU(b) == prefix;
   uint before = work_group_scan_exclusive_add(eq);
+#endif
 #ifdef QSA_LIST
   // (each word's seen tiles as a bit mask, QSA_TPW tiles of QSA_BPT blocks a word, built as the word is: counted by
   //  popcount, written by ctz. Step 2, 2026-12-09: step 1 scanned each tile's blocks twice, and qsa_select took
@@ -1216,8 +1294,27 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
   for (int jw = 0; jw < w1 - w0; ++jw) {  // (w1 - w0 <= QSA_LW: the host's rule)
     const int w = w0 + jw;
 #else
-  for (int w = w0; w < w1; ++w) {
+  for (int jw = 0; jw < w1 - w0; ++jw) {
+    const int w = w0 + jw;
 #endif
+#ifdef QSA_R11
+    uint bits = gtw[jw];
+    if (!all) {
+      uint e = eqw[jw];
+      while (e && before < k) {
+        const int j = ctz(e);
+        bits |= 1u << j;
+        ++before;
+        e &= e - 1u;
+      }
+    }
+#ifdef QSA_OWN
+    {
+      const int ownb = (pos0 + m) / QR;
+      if (ownb >= w * 32 && ownb < w * 32 + 32 && ownb < nv) bits |= 1u << (ownb - w * 32);
+    }
+#endif
+#else
     uint bits = 0;
     for (int j = 0; j < 32; ++j) {
       const int b = w * 32 + j;
@@ -1235,6 +1332,7 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
 #endif
       bits |= (take ? 1u : 0u) << j;
     }
+#endif
     mask[(size_t)m * qmw + w] = bits;
 #ifdef QSA_LIST
     {
@@ -1613,6 +1711,12 @@ inline float q4ssb_dot_c4_reg(float2 sm, uint2 q, const float* xv) {
 #if !defined(HC_SHAPE) || defined(HC_F32) || defined(HC_BF16) || defined(HC_Q4S) || defined(HC_TAIL) || \
     defined(HC_WAHEAD) || HC_SHC != 4 || (HC_SE % 512) != 0
 #error "HC_KS4: requires HC_SHAPE, Q8/Q8S weights, HC==4, E%512==0, without HC_TAIL or HC_WAHEAD"
+#endif
+#endif
+// -DHC_UPAHEAD (2026-12-27, opt-in ARC_HC_UP_AHEAD): hc_up1 loads all HC streams' weights before their dots (one
+// superblock, HC_UPN, Q8 / Q8S); the same sums in the same order: bit for bit
+#if defined(HC_UPAHEAD) && (!defined(HC_SHAPE) || defined(HC_F32) || defined(HC_BF16) || !defined(HC_UPN) || HC_RT != 1)
+#error "HC_UPAHEAD: one row, HC_SHAPE, HC_UPN, Q8 / Q8S"
 #endif
 #endif
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -2246,14 +2350,39 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
 #ifdef HC_UPN
   // -DHC_UPN=HC (2026-12-07): every stream's dot first, then the reductions and gates in the same order: the loads of
   // all HC rows in flight at once instead of one row per reduction (the same sums: bit for bit)
+#ifdef HC_UPAHEAD
+  float up_d[HC_UPN];
+  uint4 up_q[HC_UPN];
+#pragma unroll
+  for (int c = 0; c < HC_UPN; ++c) {
+    const int n = c * E + i;
+#ifdef HC_Q8S
+    __global const uchar* p = wu + ((size_t)n * nsb) * 320;
+    up_d[c] = ((__global const float*)p)[get_sub_group_local_id()];
+    up_q[c] = vload4(0, (__global const uint*)(p + 64 + 16 * get_sub_group_local_id()));
+#else
+    __global const uchar* p = wu + ((size_t)n * nsb) * 272;
+    up_d[c] = vload_half(get_sub_group_local_id() / 2, (__global const half*)p);
+    up_q[c] = vload4(0, (__global const uint*)(p + 16 + 16 * get_sub_group_local_id()));
+#endif
+  }
+#endif
   float acc_c[HC_UPN][HC_RT];
 #pragma unroll
   for (int c = 0; c < HC_UPN; ++c) {
 #pragma unroll
     for (int r = 0; r < HC_RT; ++r) acc_c[c][r] = 0.0f;
+#ifdef HC_UPAHEAD
+#ifdef HC_Q8S
+    acc_c[c][0] += q8ssb_dot_r(up_d[c], up_q[c], xs[0]);
+#else
+    acc_c[c][0] += q8sb_dot_r(up_d[c], up_q[c], xs[0]);
+#endif
+#else
     for (int sb = 0; sb < HC_DSB(nsb); ++sb)
 #pragma unroll
       for (int r = 0; r < HC_RT; ++r) acc_c[c][r] += HC_UP_DOT(c * E + i, sb, r);
+#endif
   }
 #pragma unroll
   for (int c = 0; c < HC_UPN; ++c) {

@@ -33,9 +33,12 @@
   MoeSet* moe_set_ = nullptr;      // (steps 1 and 3: the chunk's set; null: the last chunk's rows, in place)
   const MoeSet* moe_b_ = nullptr;  // (step 2: the chunk whose tiles run, for its residual offsets in moe_gemm)
 
-  static bool moe_seg_env() {
-    static const bool v = getenv("ARC_MOE_SEG") && atoi(getenv("ARC_MOE_SEG")) != 0;
-    return v;
+  // (on Xe-LPG by default since 2026-12-25: the 125H, Qwen4 35B-A3B fast / precise with every expert cached, the
+  //  10,540-token prompt, bit for bit, prompt +1.5 %; 95 / 168 MiB; not taken with a partial expert cache. The other
+  //  kinds opt-in through ARC_MOE_SEG=1 / =0)
+  bool moe_seg_env() const {
+    static const int e = getenv("ARC_MOE_SEG") ? (atoi(getenv("ARC_MOE_SEG")) != 0 ? 1 : 0) : -1;
+    return e >= 0 ? e != 0 : (gemm_kind() == gemm::Kind::XeLPG && !q2mm_);  // (Qwen4 fast; precise measured slower)
   }
   static bool moe_seg_xcheck() {  // (ARC_XCHECK, a debug check: the slots and the table, moe_seg_layer)
     static const bool v = getenv("ARC_XCHECK") != nullptr;
@@ -54,8 +57,9 @@
                       : tp_on()             ? "a split model"
                       : n < 1               ? "segments of one chunk"
                                             : nullptr;
+    static const bool say = getenv("ARC_MOE_SEG") != nullptr;
     if (why) {
-      zlog::eprintf("inferzero: ARC_MOE_SEG=1: not taken (%s)\n", why);
+      if (say) zlog::eprintf("inferzero: ARC_MOE_SEG=1: not taken (%s)\n", why);
       return;
     }
     const size_t M = max_chunk, E = hp.n_embd, S = M * hp.n_expert_used, Fp = hp.n_ff_exp_pad, NE = hp.n_expert,
@@ -83,8 +87,9 @@
       s.mh = buf(S * Fp * 4);
       if (q2_) s.mh2 = buf(S * Fp * 4);
     }
-    zlog::eprintf("inferzero: ARC_MOE_SEG=1: the experts' gate / up decoded once per segment of %d chunks, %.0f MiB "
-                  "for the chunks' MoE rows\n", n + 1, (gpu_bytes - b0) / 1048576.0);
+    if (say)
+      zlog::eprintf("inferzero: ARC_MOE_SEG=1: the experts' gate / up decoded once per segment of %d chunks, %.0f MiB "
+                    "for the chunks' MoE rows\n", n + 1, (gpu_bytes - b0) / 1048576.0);
   }
   // a segment of nch chunks takes the three steps? (the expert cache asked once: every expert in it)
   bool moe_seg_try(int nch) {
@@ -92,10 +97,11 @@
       return false;
     if (xc_ && !xc_->all_in()) {
       static bool said = false;
+      static const bool say = getenv("ARC_MOE_SEG") != nullptr;
       if (!said) {
         said = true;
-        zlog::eprintf("inferzero: ARC_MOE_SEG=1: not taken in a segment (the expert cache does not hold every "
-                      "expert)\n");
+        if (say) zlog::eprintf("inferzero: ARC_MOE_SEG=1: not taken in a segment (the expert cache does not hold every "
+                               "expert)\n");
       }
       return false;
     }

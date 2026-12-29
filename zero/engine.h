@@ -1386,6 +1386,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (T >= 128) ple_read_ahead(tokens + c0 + T, std::min(step, n - c0 - T + more));
       media_pos(tokens + c0, T);
       const bool marks = progress && T >= mark_min && pp_first() && pp_last();
+      struct SkipLast { bool& s; ~SkipLast() { s = false; } } skip_last{last_ffn_skip_};
+      last_ffn_skip_ = hp.hc && hp.moe && !hp.ds41 && !hp.inkling && c0 + T < n &&
+                       !mtp_block_ && !dfl_ && !dbg_rows && pp_first() && pp_last() &&
+                       batch_.empty();
       for (auto& L : layers_) {
         run_layer(L, T, Mp);
         const size_t ln = (size_t)(&L - layers_.data()) + 1;
@@ -1430,6 +1434,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (x_views_.empty() || n > lm_seg_)
       throw std::runtime_error("forward_layer_major: " + std::to_string(n) + " tokens, the segment's buffer holds " +
                                std::to_string(x_views_.empty() ? 0 : lm_seg_));
+    struct SkipBack { bool& s; ~SkipBack() { s = false; } } skip_back{last_ffn_skip_};
+    last_ffn_skip_ = false;
     deferred_ = false;
     att_guard(n);  // (each layer writes the whole span: see forward)
     const int pos0 = pos, nch = (n + max_chunk - 1) / max_chunk;
@@ -1514,7 +1520,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       } else {
         for (int c = 0; c < nch; ++c) {
           const int Mp = enter(c);
+          last_ffn_skip_ = hp.hc && hp.moe && !hp.ds41 && !hp.inkling && li + 1 == layers_.size() &&
+                           c + 1 < nch && !mtp_block_ && !dfl_ && !dbg_rows && pp_first() && pp_last() &&
+                           batch_.empty();
           run_layer(L, cur_T_, Mp);
+          last_ffn_skip_ = false;
           ck.after_layer(L, c);
         }
       }
@@ -2498,6 +2508,12 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   }
 
   int prof_group_ = -1;  // ARC_PROF_LAYERS=n: profile names carry the layer group (il / n)
+  // (a prompt chunk before the last: the last layer's FFN / final combine write no state another chunk or the head
+  //  reads; its attention ran and wrote the cache. Bit for bit the same final logits; skipped only on full stages)
+  bool last_ffn_skip_ = false;
+  // (the last layer of a skipped prompt chunk: its K/V and QSA pool / tail are written, but the attention itself and
+  //  its output projection go to the discarded residual stream and are not run)
+  bool attn_cache_only_ = false;
   void run_layer(Layer& L, int T, int Mp) {
     static const int pg = getenv("ARC_PROF_LAYERS") ? atoi(getenv("ARC_PROF_LAYERS")) : 0;
     prof_group_ = pg > 0 ? L.il / pg : -1;
@@ -2528,8 +2544,19 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], T, Mp, act32_for(false), 0,
                L.il == hp.ple_layer ? -1 : 2 * L.il - 1, cmb0);
         if (dfl_) dfl_capture(L.il - 1, T, Mp, true);  // (quantized again for fc, aq_ unchanged: dfl_capture)
+        if (dfl_) dfl_capture(L.il - 1, T, Mp, true);  // (quantized again for fc: the same rows, aq_ unchanged)
+        struct CacheOnly {
+          bool& s;
+          ~CacheOnly() { s = false; }
+        } cache_only{attn_cache_only_};
+        attn_cache_only_ = last_ffn_skip_ && &L == &layers_.back() && !hp.recurrent(L.il) && !hp.qwen3;
         if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
         else layer_attn(L, T, Mp);
+        if (last_ffn_skip_ && &L == &layers_.back()) {
+          hc_pend_ld_ = -1;
+          hc_pend_il_ = -1;
+          return;
+        }
         // (ARC_HC_CFUSE: one row's combine done inside the FFN mixer right after it, hc_mix's cmb_ld; not with the
         //  debug rows, which read the streams between. A prompt chunk's inside the mixer's norm: ARC_HC_CNORM)
         const bool cfuse = hc_ctake_ok(T) && !dbg_rows;
