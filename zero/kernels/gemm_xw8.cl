@@ -5,7 +5,7 @@
 //
 // gemm_x8.cl (the 140T's XMX GEMM) reads gemm.cl's 16-lane weight layout with 8 lanes one word a lane at a time: 16
 // reads of 32 bytes per column half and 64 values, and each activation row in two 32-byte reads; ocloc arl-h counts
-// ~110 instructions and ~13 sends per DPAS (docs/xe2-tuning.md section 12). Here:
+// ~110 instructions and ~13 sends per DPAS (docs/tuning.md section 9). Here:
 //   - a 16-column group's 64 values of a chunk in 4 block reads of 8 words: lane l gets word w of column l (half 0)
 //     in component 2k and of column 8 + l (half 1) in 2k + 1, as the layout interleaves them every 16 words;
 //   - an activation row's 64 bytes of a chunk in one 2-word block read (values 0..31, 32..63);
@@ -447,7 +447,7 @@ __kernel void gemm_xw8(__global const uint* restrict wq, __global const uint* re
 #define XS_RD(p) as_int8(intel_sub_group_block_read8((__local const uint*)(p)))
 #define XS_WR(p, x) intel_sub_group_block_write8((__local uint*)(p), as_uint8(x))
 #ifdef XW_PTR
-  // -DXW_PTR (ARC_GEMM_XW_PTR, 2026-11-21, opt-in; the kernel-loop audit, docs/xe2-tuning.md 16): the copy's
+  // -DXW_PTR (ARC_GEMM_XW_PTR, 2026-11-21, opt-in; the kernel-loop audit, docs/tuning.md 9): the copy's
   // addresses set once. ocloc dg2-g10 counted the big tile's loop at 410 instructions for 33 DPAS, most of them
   // XS_SRC's 64-bit address rebuilt from the chunk index for every unit, and the units' `v < XS_U * XS_CPS` tests in
   // branches. Here each of this sub-group's units gets its source at the first stage, its step a stage (A's chunks 128

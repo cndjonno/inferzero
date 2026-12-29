@@ -864,6 +864,7 @@
           auto call_ok = [&](int tok) {
             const std::string pc = tok_.piece(tok);
             bool ok = !pc.empty() && (!tok_.is_special(tok) || tcc->special_ok(pc)) && step.ok(pc);
+            if (!ok && std::find(stop_ids_.begin(), stop_ids_.end(), tok) != stop_ids_.end()) ok = tcc->may_stop(call);
             if (first && !ok) { ++n_tool_fixed; refused = tok; }
             first = false;
             return ok;
@@ -1073,7 +1074,7 @@
           const size_t o = text.find(tcc->open(), from);
           if (o != std::string::npos) call_from = o + strlen(tcc->open());
         }
-        if (call_from != std::string::npos && text.find(tcc->close(), std::max(from, call_from)) != std::string::npos)
+        if (call_from != std::string::npos && tcc->closed(text, call_from, from) != std::string::npos)
           call_from = std::string::npos;
       }
       bool hit_stop = false;
@@ -1117,7 +1118,8 @@
           const int ch = dg.add(dg_drafted, std::chrono::duration<double, std::milli>(dg_t1 - dg_t0).count(), gen.size() - dg_g0);
           if (ch == 1)
             LOG_INF("[%s] slot %d: drafting off (%.1f ms a token drafted, %.1f plain); tried again in %d steps "
-                    "(ARC_MTP_AUTO=0: always drafts)\n", id.c_str(), my_slot, dg.d_per(), dg.p_per(), dg.plain_left);
+                    "(set ARC_MTP_AUTO=0 to always draft)\n",
+                    id.c_str(), my_slot, dg.d_per(), dg.p_per(), dg.plain_left);
           if (ch == 2) LOG_INF("[%s] slot %d: drafting on again (%.1f ms a token plain)\n", id.c_str(), my_slot, dg.p_per());
         }
         dg_have = false;

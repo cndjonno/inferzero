@@ -3,8 +3,8 @@
 A tour of what inferzero does well, what each feature is for, how to use it, and what it measured. The numbers
 come from [before-after.md](before-after.md) (how each was measured) and the [CHANGELOG](../CHANGELOG.md); the
 test laptop is a Core Ultra 5 125H (Arc iGPU, no XMX) with 32 GB of RAM; numbers from other GPUs name the card and
-come from their owners' runs. The step-by-step guide is [USAGE.md](../USAGE.md). Speed by date:
-[speed-progress.md](speed-progress.md).
+come from their owners' runs. The step-by-step guide is [USAGE.md](../USAGE.md). Every change
+with its numbers: [before-after.md](before-after.md); tuning: [tuning.md](tuning.md).
 
 ## 1. Fast prompts on an iGPU
 
@@ -272,13 +272,13 @@ several.
   (Alchemist: A770 / A750 / A580 / A380, on the Arc 140T's preset since 2026-11-16) and the Data Center GPU Max
   (its own defaults since 2026-11-21). The engine tells eight GPU kinds apart by their PCI ID, each with defaults of
   its own (`zero/gemm/kind.h`); XMX for the prompt GEMMs after a start-up check, and scripts that measure each
-  setting ([xe2-tuning.md](xe2-tuning.md)). Users measured the 27B's 4K prompt at 2,972 tok/s on a Pro B70
+  setting ([tuning.md](tuning.md)). Users measured the 27B's 4K prompt at 2,972 tok/s on a Pro B70
   (2026-11-18), 1,984.6-1,991.8 on a Pro B60 on Linux (2026-11-22), 1,772-1,774 on an A770 on Linux (2026-11-23) and
   2,910 on one stack of a Data Center GPU Max 1550 (2026-11-21); a Pro B60 runs Qwen4 35B-A3B's precise 4K prompt at
   1,110 tok/s (2026-12-08). **Inkling 2 Mini** reads a 4K / 16K prompt at 2,527 / 2,567 tok/s on a Pro B70 and 1,818 /
   1,732 on a Pro B60 since its attention runs on XMX (2026-12-18). README, "Discrete Arc GPUs", has more.
 - **Defaults per GPU kind from the owners' runs** (since 2026.12.11.02; each turns off with `=0`, the switches in
-  [xe2-tuning.md](xe2-tuning.md)):
+  [tuning.md](tuning.md)):
   - the B-series: the lean expert tile, the H8 XMX tile for Inkling 2's and Qwen4's fast-mode dense products and the
     Q8_0 experts' fast path (2026.12.18.05, a Pro B70, #122: Qwen4 fast 4K +7.7 %, +5.4-5.6 % and +15.8 % on Q8_0
     files; the fast mode's KL 0.0148 -> 0.0182, inside its limit), four more bit-for-bit ones in 2026.12.19.05

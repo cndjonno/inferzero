@@ -1131,7 +1131,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     //  allows with 128K tokens of context (32K until 18 Oct), or at least 3/4 of it. The context took the memory
     //  before (35B: 254K tokens and a 60 % cache: generation 33 / 19 instead of 43 / 23 tok/s, with pauses for the
     //  SSD); Flash Next, whose experts are 3x the GPU share, was left at the minimum context of 4096. Context sweep
-    //  18 Oct (docs/speed-progress.md): 35B UD-IQ4_XS at 131K keeps 81 % of the experts and answers as fast as at
+    //  18 Oct: 35B UD-IQ4_XS at 131K keeps 81 % of the experts and answers as fast as at
     //  64K; Flash Next loses 2-6 % from 32K to 131K.)
     if (stream_ && opt.dry) {
       // (ARC_TP_SIM: every shard or stage on this one GPU. =0 is off, as everywhere: until 2026-12-11 it counted here)
@@ -1397,10 +1397,12 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       x_rows_ = T;
       if (!pp_end()) {  // (an earlier stage: its rows to the next one, no head)
         pp_save(c0, T, x_);
+        if (c0 + T < n && std::binary_search(ck_want_.begin(), ck_want_.end(), pos)) ckpt_take_local();
         if (profile) collect_profile();
         continue;
       }
       if (mtp_block_) mtp_prefill(tokens + c0, T, Mp, pos - T);
+      if (c0 + T < n && std::binary_search(ck_want_.begin(), ck_want_.end(), pos)) ckpt_take_local();
       if (!pp_no_head_ && c0 + T >= n) head(T);
       if (profile) collect_profile();
     }
@@ -1495,6 +1497,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (!ple_views_.empty()) ple_emb_ = ple_views_[c];
       cur_T_ = chunk_T(c);
       // (a last chunk of up to 8 rows leaves its next layer's input ready (post_norm_add), but chunk 0 runs next)
+      pna_done_ = nullptr;
       pos = pos0 + c * max_chunk;
       if (hp.ds41) ds_use_chunk(c);
       if (rp_seg) {
@@ -1722,7 +1725,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                               opt.dflash + (opt.mtp_block ? "" : "|nomtp") + "|" +
                               std::to_string(opt.mtp_drafts) + "|" + std::to_string(max_chunk) + "|" +
                               cl_.device_id + cl_.compiler_id + cl_.compiler_env +
-                              "|w5" + (server ? "p" : "") + (server && qsa ? "q" : "") +
+                              "|w5" + (kernel_trim() ? "t" : "") + (server ? "p" : "") + (server && qsa ? "q" : "") +
                               (copy_on() && !has_mtp ? "|copy" : "") +
                               (batch_ok() ? "|s" + std::to_string(slot_count()) : std::string());
       char hex[17];
@@ -2429,7 +2432,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     h8_pre_live_ = false;  // (aq_ gets new rows: rmsnorm_h8's rotation is no longer theirs; audit 2026-11-14 I3)
     float eps = hp.eps;
     int wh = 0;
-    set_args(k_rmsnorm_, 0, x, row_off, w, K, Mp, T, eps, aq_, asc_, absum_, big_, wh, act32);
+    const cl_kernel k = K == hp.n_embd ? few_rows(k_rmsnorm_few_, k_rmsnorm_, T) : k_rmsnorm_;
+    set_args(k, 0, x, row_off, w, K, Mp, T, eps, aq_, asc_, absum_, big_, wh, act32);
     size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
     if (wide_rows(T)) {  // (a work-group per 16 superblocks, each summing the row itself; the valid rows only)
       gws[0] = 256 * (size_t)((K / 256 + 15) / 16);
@@ -2438,8 +2442,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // (--prof's bytes: the valid rows' floats and the norm weight read; the int8 rows, their scales (per 32 or 256)
     //  and per-16 sums written, and H8R's float copy where the engine keeps one, H8F)
     launch_bytes((uint64_t)T * K * 4 + (uint64_t)K * 4 +
-                 (uint64_t)T * (K + K / (act32 ? 32 : 256) * 4 + K / 16 * 2 + (h8f_off_ ? (uint64_t)K * 4 : 0)));
-    run("rmsnorm_quant", k_rmsnorm_, 2, gws, lws);
+                 (uint64_t)T * (K + K / (act32 ? 32 : 256) * 4 + K / 16 * 2 +
+                                (h8f_off_ && k == k_rmsnorm_ ? (uint64_t)K * 4 : 0)));
+    run("rmsnorm_quant", k, 2, gws, lws);
   }
 
   // ---------------------------------------------------------------- forward pieces
@@ -2564,10 +2569,18 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (dfl_) dfl_capture(L.il, T, Mp);
       return;
     }
+    // (an output norm and the input norm after it in one launch, norm_one: the FFN's after the attention's, and the
+    //  next layer's attention's after the FFN's, where that layer runs next on the same rows. A pass that was stopped
+    //  leaves no norm done for the next one)
+    if (&L == &layers_.front()) pna_done_ = nullptr;
+    const bool fold = hp.post_norms && norm_one() && wide_rows(T) && !dbg_rows && !hp.moe_layer(L.il);
+    pna_next_ = fold ? L.post_norm : nullptr;
+    pna_mp_ = Mp;
     if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
     else if (tp_att_idle_) tp_attn_idle(L.attn_out_norm);  // (ARC_TP_ATT_KVSPLIT: no attention here, its weights, KV)
     else layer_attn(L, T, Mp);
     if (dbg_rows) dbg_row(T - 1);
+    pna_next_ = fold && !dfl_ && &L != &layers_.back() && !hp.recurrent((&L + 1)->il) ? (&L + 1)->attn_norm : nullptr;
     if (hp.moe_layer(L.il)) layer_moe(L, T, Mp);
     else layer_ffn(L, T, Mp);
     if (dbg_rows) dbg_row(T - 1);

@@ -95,8 +95,8 @@ Their speed can only be measured by users who have those cards (GitHub issue #4)
 | `tools/server_plan.h` | `serverz --plan-for`: what `--ctx auto` would load on GPUs of other sizes and kinds, nothing loaded ([docs/plan-for.md](docs/plan-for.md)); `--plan-gpus`: the same for this PC's cards |
 | `tools/server_gpus.h` | `serverz --list-gpus`: this computer's GPUs for the launchers' list ([docs/launcher-design.md](docs/launcher-design.md)) |
 | `tools/server_live_chats.h` | the web UI's chats on several devices at once |
-| `docs/before-after.md` | every change with its numbers; `docs/speed-progress.md`, `docs/lessons-intel-arc-igpu.md` for history and what did not work |
-| `docs/multi-gpu.md`, `docs/xe2-tuning.md` | split models and GPUs with XMX (B-series, B390, Arc 140T, Alchemist): design, failsafes, switches and their defaults per GPU kind, what users measured |
+| `docs/before-after.md` | every change with its numbers; `docs/tuning.md`: every switch and its default per GPU kind, how to sweep a GPU, what helped and what did not |
+| `docs/multi-gpu.md` | split models: design, failsafes, switches, what users measured |
 | `docs/architecture.md`, `docs/linux-port.md` | how the engine works and the source layout; the Linux port |
 | `bench/` | `gpu_sweep.ps1` / `.sh` (every setting, tile and drafting mode on any GPU, the attention plan at depth, with per-kernel profiles), `f33_sweep.ps1`, `website_bench.ps1` / `.sh`, `gpu_bench.cpp`, `xw_peak.cpp`, `pp_kit.cpp` (new forms of two prompt kernels, the DeltaNet's and the expert tiles', timed without a model on 16-lane XMX cards), micro-benchmarks; `task_gen.cpp` / `task_run.cpp` / `task_score.sh` (generated coding tasks: made, asked, scored in a closed box, [docs/design-task-tests.md](docs/design-task-tests.md)) |
 | `docker/` | `Dockerfile`, `compose.yaml`, `kubernetes.yaml`, `entrypoint.sh`: the server in a container on Linux (run on Unraid; Kubernetes not tested yet) |

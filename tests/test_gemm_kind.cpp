@@ -70,12 +70,21 @@ int main() {
           only([](const D& g) { return g.gemv_mt_q2f; }, [&](K k) { return like_a770(k) || k == K::XeLPG; }) &&
           only([](const D& g) { return g.gv_sgnpop; }, sgnpop) &&
           only([](const D& g) { return g.p140_q8; }, like_a770) &&
+          only([](const D& g) { return g.hc_upmix_seq; }, like_a770) &&
           only([](const D& g) { return g.ink_o_conv; }, like_a770) &&
           only([](const D& g) { return g.ink_mix_batch; }, like_a770) &&
           only([](const D& g) { return g.ink_dec_kb == 3; }, like_a770) &&
           only([](const D& g) { return g.hc_dec == 2; }, like_a770) &&
           only([](const D& g) { return g.moe_four_seq; }, like_a770) &&
           only([](const D& g) { return g.hc_upmix_tm == 8; }, like_a770));
+  const auto measured_or_xmx = [&](K k) { return k != K::XeLP && k != K::XeHPC; };
+  def("a token's norms read ahead and folded, no unread rows: Xe-LPG and every kind with XMX but a Data Center Max",
+      only([](const D& g) { return g.norm_one; }, measured_or_xmx) &&
+          only([](const D& g) { return !g.h8_rows; }, measured_or_xmx));
+  def("one token's Q8_0 and IQ4_NL through gemv_v on the same kinds, IQ4_NL at 2 rows on 16 lanes, else 4",
+      only([](const D& g) { return g.gv_regs; }, measured_or_xmx) &&
+          only([](const D& g) { return g.gv_regs_nl == 2; },
+               [](K k) { return k == K::Xe2LPG || k == K::Xe3LPG || k == K::Xe2HPG; }));
   def("the B-series' forms on Lunar and Panther Lake too, no other kind (2026-12-26)",
       only([](const D& g) { return g.hc_upmix_2d; }, like_b) && only([](const D& g) { return g.f32_xmx; }, like_b) &&
           only([](const D& g) { return g.ink_q16_xmx; }, like_b) &&
@@ -143,6 +152,10 @@ int main() {
       d(K::XeLPG, 896).gdn_gates_apart && d(K::XeHPG, 4096).gdn_gates_apart && !d(K::Xe2HPG, 1280).gdn_gates_apart &&
           d(K::XeLPGPlus, 1024).gdn_gates_apart && d(K::Xe2LPG, 0).gdn_gates_apart &&
           d(K::Xe3LPG, 0).gdn_gates_apart && !d(K::XeLP, 0).gdn_gates_apart && !d(K::XeHPC, 0).gdn_gates_apart);
+  def("several chats' DeltaNet launches in one on Xe-LPG and every kind with XMX but a Data Center Max",
+      d(K::XeLPG, 896).gdn_slots && d(K::XeLPG, 0).gdn_slots && !d(K::XeLP, 0).gdn_slots &&
+          d(K::XeLPGPlus, 1024).gdn_slots && d(K::Xe2LPG, 0).gdn_slots && d(K::Xe3LPG, 0).gdn_slots &&
+          d(K::XeHPG, 4096).gdn_slots && d(K::Xe2HPG, 1280).gdn_slots && !d(K::XeHPC, 0).gdn_slots);
   def("the outputs rotated where they are made on every GPU with XMX but a Data Center Max",
       d(K::XeHPG, 4096).h8_out && d(K::Xe2HPG, 1280).h8_out && d(K::Xe2HPG, 2048).h8_out && !d(K::XeLPG, 896).h8_out &&
           d(K::XeLPGPlus, 1024).h8_out && d(K::Xe2LPG, 0).h8_out && d(K::Xe3LPG, 0).h8_out &&
@@ -169,6 +182,10 @@ int main() {
     for (int th : {0, 1024, 1280, 2048, 4096})
       if ((K)k != K::XeLPG) one_same = one_same && d((K)k, th).moe_one_precise == d((K)k, th).precise_one;
   def("the experts' part of the precise mode's defaults goes with the whole on every other kind", one_same);
+  bool t8_x8 = true;
+  for (int k = 0; k < (int)K::Count; ++k)
+    t8_x8 = t8_x8 && d((K)k, 1280).moe_one_t8 == ((K)k == K::XeHPG || (K)k == K::XeLPGPlus);
+  def("tiles of 8 slots or fewer without their empty half's products on Alchemist and the 140T / 130T", t8_x8);
   def("Qwen4's fast mode: the experts with one scale a column and a token on a B50, B580, B60, Lunar and Panther Lake",
       d(K::Xe2LPG, 0).moe_one_fast && d(K::Xe3LPG, 0).moe_one_fast && d(K::Xe2HPG, 1024).moe_one_fast &&
           d(K::Xe2HPG, 1280).moe_one_fast && !one_rest);
@@ -390,6 +407,11 @@ int main() {
   def("same_tp_die rejects cross-architecture and zero/non-matching pairs",
       !gemm::same_tp_die(0xE211, 0x56A0) && !gemm::same_tp_die(0xE212, 0x7D55) &&
           !gemm::same_tp_die(0xE211, 0));
+  bool sums_ok = true;
+  for (int k = 0; k < (int)K::Count; ++k)
+    sums_ok = sums_ok && d((K)k, 1280).ink_sums ==
+                             ((K)k == K::XeLPG || gemm::kinds_xmx8((K)k) || gemm::kinds_xmx16((K)k));
+  def("Inkling's norms and state mixing with fewer barriers on Xe-LPG and every XMX kind (2026-12-28)", sums_ok);
   def("Inkling's f32 rows read ahead on 16-lane XMX only (2026-12-27)",
       d(K::Xe2HPG, 2048).ink_f32_ahead && d(K::Xe2LPG, 0).ink_f32_ahead && d(K::Xe3LPG, 0).ink_f32_ahead &&
           !d(K::XeHPG, 4096).ink_f32_ahead && !d(K::XeLPGPlus, 1024).ink_f32_ahead &&

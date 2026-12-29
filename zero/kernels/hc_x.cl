@@ -243,6 +243,28 @@ inline float8 hx_add(float8 r, const float8* s, const float4 d, const float8 a) 
 }
 #endif
 
+// -DHX_SEQ (8 lanes, Q8S / Q6S rows): one pass's 8 rows of a chunk against its four 16-value blocks, each sum converted
+// and added before the next product, so one is held in registers and not four: hx_sums + hx_add's values in their order
+#ifdef HX_SEQ
+#if !defined(HX_XMX8) || !defined(HX_Q8S)
+#error "hc_upmix: HX_SEQ with HX_XMX8 and HX_Q8S / HX_Q6S only"
+#endif
+inline float8 hx_seq(float8 r, __global const char* a, int m0, const uint8 lo, const uint8 hi, const float4 d,
+                     const float8 sc) {
+  const uint4 z = (uint4)(0u);
+  uint2 v[8];
+#pragma unroll
+  for (int p = 0; p < 8; ++p)
+    v[p] = intel_sub_group_block_read2((__global const uint*)(a + (size_t)(m0 + p) * 256));
+  const int8 al = (int8)(v[0].s0, v[1].s0, v[2].s0, v[3].s0, v[4].s0, v[5].s0, v[6].s0, v[7].s0);
+  r = fma(d.x * convert_float8(hx_x8_mad(al, as_int8((uint8)(lo.lo, z)), (int8)(0))), sc, r);
+  r = fma(d.y * convert_float8(hx_x8_mad(al, as_int8((uint8)(z, lo.hi)), (int8)(0))), sc, r);
+  const int8 ah = (int8)(v[0].s1, v[1].s1, v[2].s1, v[3].s1, v[4].s1, v[5].s1, v[6].s1, v[7].s1);
+  r = fma(d.z * convert_float8(hx_x8_mad(ah, as_int8((uint8)(hi.lo, z)), (int8)(0))), sc, r);
+  return fma(d.w * convert_float8(hx_x8_mad(ah, as_int8((uint8)(z, hi.hi)), (int8)(0))), sc, r);
+}
+#endif
+
 #ifdef HX_XMX
 #define HX_XO , 64 * j
 #else
@@ -374,8 +396,16 @@ __kernel void hc_upmix(__global const uint* restrict wq, __global const uint* re
 #pragma unroll
       for (int t = 0; t < HX_T8; ++t) {
         const int mt = m0 + 8 * t;
+#ifndef HX_SEQ
         float8 s[HX_NC];
-#ifdef HX_CHAIN
+#endif
+#if defined(HX_SEQ) && defined(HX_CHAIN)
+        s0[t] = ps ? hx_seq(s0[t], aq1 + 64 * j, mt, lo, hi, d, HX_S1(t))
+                   : hx_seq(s0[t], aq0 + 64 * j, mt, lo, hi, d, HX_S0(t));
+#elif defined(HX_SEQ)
+        s0[t] = hx_seq(s0[t], aq0 + 64 * j, mt, lo, hi, d, HX_S0(t));
+        s1[t] = hx_seq(s1[t], aq1 + 64 * j, mt, lo, hi, d, HX_S1(t));
+#elif defined(HX_CHAIN)
         if (ps) {
           HX_SUMS1(s);
           s0[t] = hx_add(s0[t], s, d, HX_S1(t));
