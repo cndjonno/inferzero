@@ -609,8 +609,8 @@ struct GpuDefaults {
   bool hc_upmix_2d = false;
   // a prompt chunk's hc_down, both int8 passes in one launch (hc_x.cl hc_down2, ARC_HC_DOWN2; set in defaults_for)
   bool hc_down2 = false;
-  // hc_down2's tokens a sub-group (-DHD_TM=8 / 16, ARC_HC_DOWN2_TM; set in defaults_for): 8 on Xe-LPG (no spills,
-  // twice the work-groups), 16 elsewhere
+  // hc_down2's tokens a sub-group (-DHD_TM=8 / 16, ARC_HC_DOWN2_TM; set in defaults_for): 8 on Xe-LPG
+  // (0 bytes spill at 256 registers, twice the work-groups), 16 elsewhere
   int hc_down2_tm = 16;
   // hc_down2's sub-groups along y (ARC_HC_DOWN2_WGY; set in defaults_for): 16 on Xe-LPG (256 threads a work-group,
   // their columns' weights shared in L1), 1 elsewhere
