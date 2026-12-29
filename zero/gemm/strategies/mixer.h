@@ -174,9 +174,6 @@ static int hc_down2_env() {
   static const int e = getenv("ARC_HC_DOWN2") ? std::clamp(atoi(getenv("ARC_HC_DOWN2")), 0, 3) : -1;
   return e;
 }
-// 0: not here, 1 DP4a, 2 16-lane XMX, 3 16-lane XMX emulated, 4 8-lane XMX, 5 8-lane XMX emulated
-
-// 0: not here, 1 DP4a, 2 XMX, 3 XMX emulated
 // the work-group's sub-groups along y (16 tokens each, sharing their columns' weights in L1):
 // ARC_HC_DOWN2_WGY=1 / 2 / 4 / 8 / 16, else the kind's (gemm::GpuDefaults::hc_down2_wgy): 16 on Xe-LPG (bit for bit:
 // Qwen4 GSQ 4k prompt hc_down 603 / 604 -> 580 / 569 ms); 1 elsewhere
@@ -202,6 +199,7 @@ int hc_down2_tm() const {
   }();
   return e > 0 ? e : gemm_defaults().hc_down2_tm;
 }
+// 0: not here, 1 DP4a, 2 16-lane XMX, 3 16-lane XMX emulated, 4 8-lane XMX, 5 8-lane XMX emulated
 int hc_down2_form(const GpuWeight& down, int Mp) const {
   const int env = hc_down2_env();
   if (env == 0 || (env < 0 && !gemm_defaults().hc_down2)) return 0;
