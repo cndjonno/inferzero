@@ -126,7 +126,7 @@ void hc_upmix(cl_kernel k, const GpuWeight& up, const HcUpmixPlan& p, int Mp, cl
   set_args(k, 0, wq, wh, a0, s0, a1, s1, p.res ? x_ : hc_xn_, e, hc, hco_);
   if (p.res) set_args(k, 10, nw, rinv);
   const int rows = Mp / p.tm;
-  const int wgy_max = hc_upmix_wgy();
+  const int wgy_max = p.xmx8 || p.rows2d ? 8 : hc_upmix_wgy();
   int wgy = 1;
   while (wgy < wgy_max && rows % (wgy * 2) == 0) wgy *= 2;
   size_t gws[2] = {(size_t)E, (size_t)rows}, lws[2] = {(size_t)(p.xmx8 ? 8 : 16), (size_t)wgy};
