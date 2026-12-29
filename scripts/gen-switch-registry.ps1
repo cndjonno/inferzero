@@ -107,7 +107,7 @@ $rules = @(
   @('^(VIT_Q2|VIT_XMX|VIT_ATTN_XMX|ASR_Q2)', 'the encoders (vision, audio, speech)', 'yes'),
   @('^(ASR_|WH_|VIT_|VIS_|MEDIA_)', 'the encoders (vision, audio, speech)', 'no'),
   @('^F32_XMX', 'the prompt GEMMs', 'yes'),
-  @('^(FN_|HC_|HCF_|QSA)', 'a model''s own path: Flash Next', 'yes'),
+  @('^(FN_|HC_|HCF_|QSA|PLE_AHEAD$)', 'a model''s own path: Flash Next', 'yes'),
   @('^(DS_)', 'a model''s own path: DeepSeek-V4.1', 'yes'),
   @('^(INK_)', 'a model''s own path: Inkling 2', 'yes'),
   @('^(Q3_)', 'a model''s own path: Qwen3', 'yes'),
@@ -234,6 +234,8 @@ $overrides["MOE_RG_KQ"] = "the default on Xe-LPG, Alchemist, the B-series and Xe
 $overrides["MOE_RG_FOLD"] = (
   "the default on the B-series since 2026-12-08 (bit for bit; a B60 +8 % precise pp4096 on top of XMX) and the " +
   "B390 since 2026-12-16 (+5 %), =0 off; opt-in elsewhere (the laptop's DP4a 2x slower in gate / up)")
+$overrides["MOE_RG_NG"] = ("1 opt-in everywhere (bit for bit): down projection column groups per moe_rg " +
+  "work-group; 8 on integrated 16-lane GPUs since 2026-12-29")
 $overrides["MOE_RG_TH"] = "by kind (=8 halves, =16 whole though it spills; bit for bit): whole on Xe-LPG, Alchemist"
 $overrides["MTP_AUTO"] = "stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before"
 $overrides["MTP_VOCAB_TIER"] = "opt-in (2-hit non-ASCII full-head fallback for ARC_MTP_VOCAB, per slot; bit for bit)"

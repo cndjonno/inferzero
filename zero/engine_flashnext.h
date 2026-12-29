@@ -289,7 +289,8 @@
       const bool ushp = T == 1 || urt == 2 || up_opt;
       const std::string skpc = !ushp ? " -DHC_SKPC=" + std::to_string((KP + 255) / 256 * 256) : std::string();
       const std::string udefs = rt + hc_weight_defs(up) + (up_opt ? std::string() : upn) + (ushp ? shp : skpc) + cmbd +
-                                (upq ? " -DHC_UPQ" : "") + (up_opt ? " -DHC_UP_OPT" : "") + (upahead ? " -DHC_UPAHEAD" : "");
+                                (upq ? " -DHC_UPQ" : "") + (up_opt ? " -DHC_UP_OPT" : "") +
+                                (upahead ? " -DHC_UPAHEAD" : "");
       const std::string d1 = rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
                              (tail_on ? " -DHC_TAIL=" + std::to_string(n - 16) : std::string()) +
                              (wahead_on ? " -DHC_WAHEAD" : "") + (ks4 ? " -DHC_KS4" : "");

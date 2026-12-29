@@ -476,7 +476,8 @@
         if (qsa_listed_ || T > 8 || !qsa_select_par(defs, R, lds, rr, p0, nt, qmw, QR)) {
           // (the scores in local memory, sized for the last row's blocks: QSA_SLMN, qsa_slm_words)
           const int slmn = qsa_slm_words((p0 + rr + R) / QR);
-          const std::string sdefs = defs + (qsa_listed_ ? " -DQSA_LIST" : "") + (qsa_r11() ? " -DQSA_R11" : qsa_scan() ? " -DQSA_SCAN" : "") +
+          const std::string sdefs = defs + (qsa_listed_ ? " -DQSA_LIST" : "") +
+                                    (qsa_r11() ? " -DQSA_R11" : qsa_scan() ? " -DQSA_SCAN" : "") +
                                     (slmn ? " -DQSA_SLMN=" + std::to_string(slmn) : std::string());
           cl_kernel k = kernel("ops", sdefs, "qsa_select");
           set_args(k, 0, qsa_sc_, lds, rr, p0, nt, qsa_mask_, qmw);
