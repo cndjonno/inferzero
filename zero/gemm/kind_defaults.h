@@ -1017,6 +1017,9 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  hc_down (its own 128-register form) keep 16. The 140T preset's forms (Qwen dense) keep theirs; the other kinds
   //  until measured)
   d.tile_tm_act32 = k == Kind::XeLPGPlus ? 32 : 0;
+  // (2026-12-29, bit for bit: four 16-column groups per work-group of the prompt GEMM on Xe-LPG; fast 4k profile
+  //  vs cg=2: gemm_qkv -3.9 %, gemm_z -5.0 %, gemm_ssm_out -3.6 %, gemm_o -2.1 %, total -1.6 %, same logits)
+  if (k == Kind::XeLPG && d.tile_cg == 1) d.tile_cg = 4;
 
   // (2026-12-20, bit for bit: a verification pass's GDN gates fused, no copies back. Alchemist: lact-lab's A770s
   //  (#223, Windows, ARC_BATCH=64), generation with MTP +15 to +31 % (Qwen3.5 9B code 77.3 -> 91.7 tok/s, the 27B

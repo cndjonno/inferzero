@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Xe-LPG prompt GEMMs: four column groups per work-group by default** (`zero/gemm/kind_defaults.h`).
+  `ARC_GEMM_CG=1/2` restores smaller groups. Bit-identical; kernel-kit gemm_qkv -12.5 % vs default, fast
+  4k A/B/B/A gemm_qkv -3.9 %, gemm_z -5.0 %, gemm_ssm_out -3.6 %, total profile -1.6 %.
 ## 2026-12-28: released as 2026.12.28.01
 
 - **A tool call cut off by the token limit is no longer reported as finished.** An answer that ran out of tokens

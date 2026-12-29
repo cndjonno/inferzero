@@ -80,6 +80,9 @@ That property is what every speed change is held to:
 - Tokenization equals `llama-tokenize`; chat templates render exactly like the GGUF's Jinja templates.
 
 ## Changes, newest first
+- **2026-12-29, Xe-LPG prompt GEMM: four column groups per work-group by default** (`zero/gemm/kind_defaults.h`;
+  `ARC_GEMM_CG=1/2` restores smaller). Bit-identical logits; fast 4k A/B/B/A: gemm_qkv -3.9 %, gemm_z -5.0 %,
+  gemm_ssm_out -3.6 %, gemm_o -2.1 %, total profile -1.6 %.
 
 - **2026-12-28, the key selection over many work-groups is the B-series' default from 32,768 blocks**
   (`GpuDefaults::qsa_par_from`, `ARC_QSA_PAR`; catduckgnaf, #339; opt-in from 16,384 before, the entry of #336 below).
