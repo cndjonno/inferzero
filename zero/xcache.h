@@ -453,24 +453,78 @@ struct XCache {
     hits += used;
   }
   bool in_shrink_ = false;  // (shrink's own copies out of memory: imm() -> flush -> the hook -> not again)
-  // (budget: called to keep within what Windows allows, not by a launch that failed: the caller says so itself)
-  bool shrink(bool budget = false) {
-    const zrt::WhyDefault why_("expert cache: shrink");  // (ARC_LAUNCH_STATS: its waits and cuts by cause)
-    if (in_shrink_) return false;
-    struct Guard { bool& b; explicit Guard(bool& x) : b(x) { b = true; } ~Guard() { b = false; } } guard(in_shrink_);
+  struct ShrinkGuard {
+    bool& b;
+    explicit ShrinkGuard(bool& x) : b(x) { b = true; }
+    ~ShrinkGuard() { b = false; }
+  };
+  // nothing of the cache's own still runs or waits (before a piece is freed: shrink, drop_piece)
+  void settle_all() {
     // (called from a kernel launch that ran out of memory: a failed prefetch's experts are dropped by join(), its
     // error is not thrown from here; the layer's ensure() reads them again and reports a lasting read error itself)
     all_in_ok = false;
     try { join(); } catch (const std::exception&) {}
     // (self audit 2026-11-20 A3: background fills finished and committed first: one still copying into the piece
-    //  freed below wrote freed memory, and its commit later set a slot past the shortened arrays)
+    //  freed after this wrote freed memory, and its commit later set a slot past the shortened arrays)
     fill_drain();
     wait_ens(0);
     wait_ens(1);
     zrt::sync();
     // (keep xh_held_ pinned across shrink(): oom_hook retries the active layer's kernel, which still reads host-RAM
     //  records from xaddr; shrink() only frees a VRAM pool chunk outside those addresses until ensure() / comp_reset())
-    settle_imm();  // (complement mode: the demotions out of the slots given back below have run; nothing waits now)
+    settle_imm();  // (complement mode: the demotions out of the slots given back have run; nothing waits now)
+  }
+  // frees a piece already out of its pool (bytes: with its 64 KB past the slots), and points the table entries into it
+  // at a valid slot, as set_cache leaves them
+  void free_piece(char* base, uint64_t bytes) {
+    zrt::mem_free(zc, base);
+    zrt::D().device_bytes -= bytes;
+    cache_bytes -= bytes - 65536;
+    shrunk_bytes += bytes;
+    const Pool* big = &pools[0];
+    for (auto& Q : pools) if (Q.rec > big->rec) big = &Q;
+    xaddr_def_ = (uint64_t)big->addr[0];
+    const uint64_t lo = (uint64_t)base, hi = lo + bytes;
+    for (size_t i = 0; i < (size_t)(NL + 1) * NE; ++i)
+      if (xaddr[i] >= lo && xaddr[i] < hi) xaddr[i] = xaddr_def_;
+  }
+  // Gives piece c of pool p back, wherever it lies in the pool (shrink takes the last one): the experts in it leave
+  // the cache, the slots after it move down by its slots and keep their addresses and their order of use. Only between
+  // passes (the load's placement check, engine_stream.h). False: the pool would be left with less than one layer's
+  // experts, nothing freed.
+  bool drop_piece(size_t p, size_t c) {
+    Pool& P = pools[p];
+    const int per = (int)std::max<uint64_t>(1, (1ull << 30) / P.rec);
+    const int s0 = (int)c * per;
+    if (in_shrink_ || c >= P.chunks.size() || s0 >= P.n) return false;
+    const int k = std::min(per, P.n - s0);
+    if (P.n - k < std::max(1, nloc())) return false;
+    ShrinkGuard guard(in_shrink_);
+    settle_all();
+    std::vector<int> ord;  // (the list from its head, by the new slot numbers, without the piece's)
+    for (int t = P.head; t >= 0; t = P.next[t])
+      if (t < s0 || t >= s0 + k) ord.push_back(t < s0 ? t : t - k);
+    for (int s = s0; s < P.n; ++s)
+      if (P.key[s] >= 0) where[P.key[s]] = s < s0 + k ? -1 : s - k;
+    P.addr.erase(P.addr.begin() + s0, P.addr.begin() + s0 + k);
+    P.key.erase(P.key.begin() + s0, P.key.begin() + s0 + k);
+    P.used -= std::min(std::max(P.used - s0, 0), k);
+    P.n -= k;
+    P.prev.assign(P.n, -1);
+    P.next.assign(P.n, -1);
+    P.head = P.tail = -1;
+    for (int t : ord) push_back(P, t);
+    char* base = (char*)P.chunks[c];
+    P.chunks.erase(P.chunks.begin() + c);
+    free_piece(base, (uint64_t)k * P.rec + 65536);
+    return true;
+  }
+  // (budget: called to keep within what Windows allows, not by a launch that failed: the caller says so itself)
+  bool shrink(bool budget = false) {
+    const zrt::WhyDefault why_("expert cache: shrink");  // (ARC_LAUNCH_STATS: its waits and cuts by cause)
+    if (in_shrink_) return false;
+    ShrinkGuard guard(in_shrink_);
+    settle_all();
     Pool* P = nullptr;
     for (auto& Q : pools) {
       const int per = (int)std::max<uint64_t>(1, (1ull << 30) / Q.rec);
@@ -522,16 +576,7 @@ struct XCache {
     P->prev.resize(s0);
     P->next.resize(s0);
     P->chunks.pop_back();
-    zrt::mem_free(zc, base);
-    zrt::D().device_bytes -= bytes;
-    cache_bytes -= bytes - 65536;
-    shrunk_bytes += bytes;
-    // table entries into the freed piece: to a valid slot (as set_cache leaves them)
-    const Pool* big = &pools[0];
-    for (auto& Q : pools) if (Q.rec > big->rec) big = &Q;
-    const uint64_t lo = (uint64_t)base, hi = lo + bytes;
-    for (size_t i = 0; i < (size_t)(NL + 1) * NE; ++i)
-      if (xaddr[i] >= lo && xaddr[i] < hi) xaddr[i] = (uint64_t)big->addr[0];
+    free_piece(base, bytes);
     if (!budget)
       LOG_ERR("inferzero: the GPU ran out of memory (other programs use the shared GPU memory too): expert "
               "cache reduced by %.2f GiB to %.2f GiB\n", bytes / 1073741824.0, cache_bytes / 1073741824.0);

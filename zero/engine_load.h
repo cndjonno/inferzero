@@ -49,6 +49,9 @@
               rot == 1 ? "V" : rot == 2 ? "q and K" : "q, K and V");
     else if (kv8r_env() > 0 && !rot && first_for_device("kv8r_no"))
       LOG_WRN("inferzero: ARC_KV_V8R=%d ignored: %s\n", kv8r_env(), kv8r_refused());
+    if (getenv("ARC_KERNEL_TRIM") && first_for_device("kernel_trim"))
+      LOG_INF("inferzero: ARC_KERNEL_TRIM: each kernel compiled %s the other kernels of its files\n",
+              kernel_trim() ? "without" : "with");
     gemm_src_ = read_file(dir + "/gemm.cl");
     ops_.load(dir, KernelParts::kOps);
     dec_.load(dir, KernelParts::kDecode);
@@ -70,19 +73,24 @@
     const std::string oc = outch_ < 0 ? std::string() : " -DOUTCH=" + std::to_string(outch_);
     k_rmsnorm_ = kernel("ops", (rq256 ? std::string("-cl-intel-256-GRF-per-thread ") : std::string()) + h8f_defs_ + oc,
                         "rmsnorm_quant");
+    if (norm_one())
+      k_rmsnorm_few_ = kernel("ops", h8f_few_defs() + " -DNQ_K=" + std::to_string(hp.n_embd), "rmsnorm_quant");
+    else
+      k_rmsnorm_few_ = h8_rows_env() || outch_ >= 0 ? k_rmsnorm_ : kernel("ops", "", "rmsnorm_quant");
     if (hp.inkling) {  // (Inkling 2: its own kernels, built as used, zero/engine_inkling.h; quant_rows' k_swiglu_)
-      k_swiglu_ = kernel("ops", h8f_defs_, "swiglu_quant");
+      k_swiglu_few_ = k_swiglu_ = kernel("ops", h8f_defs_, "swiglu_quant");
       auto tabs = build_iq_tables();
       if (!tabs_) tabs_ = buf(tabs.size() * 4, tabs.data());
       return;
     }
     if (hp.ds41) {  // (DeepSeek-V4.1: its shared expert's SwiGLU clamped; none of the Qwen attention / DeltaNet kernels)
-      k_swiglu_ = kernel("ops", h8f_defs_ + ds_swi_defs(), "swiglu_quant");
+      k_swiglu_few_ = k_swiglu_ = kernel("ops", h8f_defs_ + ds_swi_defs(), "swiglu_quant");
       auto tabs = build_iq_tables();
       if (!tabs_) tabs_ = buf(tabs.size() * 4, tabs.data());  // (once: a second build_kernels, H8 off, reuses it)
       return;
     }
     k_swiglu_ = kernel("ops", h8f_defs_, "swiglu_quant");
+    k_swiglu_few_ = kernel("ops", h8f_few_defs(), "swiglu_quant");
     if (getenv("ARC_CT")) conv_ct_ = std::max(1, atoi(getenv("ARC_CT")));
     {
       const char* g = getenv("ARC_CONV_GRF");
@@ -94,12 +102,15 @@
       const std::string co = (big ? std::string("-cl-intel-256-GRF-per-thread ") : std::string()) + "-DCT=" +
                              std::to_string(conv_ct_) + gdn_defs_;
       k_gdn_conv_ = kernel("ops", co, "gdn_conv");
-      k_gdn_conv1_ = kernel("ops", co + " -DCONV_UPD", "gdn_conv");
+      gdn_conv1_defs_ = co + " -DCONV_UPD";
+      k_gdn_conv1_ = kernel("ops", gdn_conv1_defs_, "gdn_conv");
     }
     k_conv_upd_ = p("conv_state_update");
-    const std::string gn = hp.hc ? "-DGATE_SIGMOID"
-                                 : h8f_defs_ + gdn_defs_ + (hp.gdn_gate_first ? " -DGNORM_GATE_FIRST" : "");
-    k_gnorm_ = kernel("ops", gn, "gated_norm_quant");
+    const auto gn_opts = [&](const std::string& h8f) {
+      return hp.hc ? std::string("-DGATE_SIGMOID") : h8f + gdn_defs_ + (hp.gdn_gate_first ? " -DGNORM_GATE_FIRST" : "");
+    };
+    const std::string gn = gn_opts(h8f_defs_);
+    k_gnorm_ = kernel("ops", gn_opts(h8f_few_defs()), "gated_norm_quant");
     // (a prompt chunk's own, over 8 rows, chunk_grf: the same two kernels where it asks for no other register file)
     k_conv_upd_c_ = kernel("ops", chunk_grf(9), "conv_state_update");
     k_gnorm_c_ = kernel("ops", chunk_grf(9) + gn, "gated_norm_quant");
@@ -154,9 +165,10 @@
       qrope_tab_ = buf((size_t)max_chunk * hp.n_rot * 4);  // (n_rot 64: 256 bytes a row, 2 MB at a chunk of 8,192)
     }
     // (the sized prep's heads: the gate read at their size, -DGATE_HD)
-    k_attn_gate_ = kernel("ops", h8f_defs_ + v4r_opt() + kv8r_gate_opt() + (hp.attn_plain ? " -DNO_GATE" : "") +
-                                     (sized ? " -DGATE_HD=" + std::to_string(hp.head_dim) : "") +
-                                     gate_sep, "attn_gate_quant");
+    const std::string ago = v4r_opt() + kv8r_gate_opt() + (hp.attn_plain ? " -DNO_GATE" : "") +
+                            (sized ? " -DGATE_HD=" + std::to_string(hp.head_dim) : "") + gate_sep;
+    k_attn_gate_ = kernel("ops", h8f_defs_ + ago, "attn_gate_quant");
+    k_attn_gate_few_ = kernel("ops", h8f_few_defs() + ago, "attn_gate_quant");
     k_gdn_gates_ = kernel("ops", gdn_defs_, "gdn_gates");
     const std::string big = "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(gq());
     k_attn_ = kernel("ops", "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(fa_gq()) + fa_vb_def() + fa_u1_def() + attn_fa_defs(), "attn_fa");

@@ -12,7 +12,7 @@
 #            tests, the failsafe); a switch no rule matches is **none** and fails -Check: add a rule
 #   steers   yes when it picks a GEMM, GEMV, expert or attention form (the shared layer's catalog takes those over)
 #   lists    where it is listed today: user (scripts/options.tsv), best (scripts/best-setups.tsv), sweep
-#            (bench/gpu_sweep.ps1 / .sh), kind (docs/xe2-tuning.md's defaults per GPU kind), docs (another doc or the
+#            (bench/gpu_sweep.ps1 / .sh), kind (docs/tuning.md's defaults per GPU kind), docs (another doc or the
 #            CHANGELOG), or none (named only in the code)
 #   fate     what the migration does with it:
 #            - "stays: a user option": in options.tsv; the launcher's rows come from the registry later (plan step 1)
@@ -59,7 +59,7 @@ foreach ($b in @(Import-Csv scripts\best-setups.tsv -Delimiter "`t" -Encoding UT
   }
 }
 $sweep = Get-Names @("bench\gpu_sweep.ps1", "bench\gpu_sweep.sh")
-$kindL = Get-Names @("docs\xe2-tuning.md")
+$kindL = Get-Names @("docs\tuning.md")
 # (userdoc: what users read or run to set a switch: the usage page, the launchers, the install and log pages; a switch
 #  named there is never "hidden" or "retire" (-Check fails on one), or Phase 1 would drop a switch users set)
 $userdoc = Get-Names @("USAGE.md", "README.md", "zero-launcher.sh", "scripts\zero-server.ps1",
@@ -75,6 +75,7 @@ $rules = @(
   @('^(SELFTEST_|SELF_CHECK|TEST_DRIVER|FAKE_OOM|FAIL_PASS|XBUILD_TEST_|XBUILD_STALL_TEST|TP_SIM|TP_LINKS_SIM|TP_OOM|SPEECH_OOM|DSP_ORACLE|DSP_CHECK|DSP_CMP|EXPERTS_CHECK|PACK_CHECK|XCHECK|XVERIFY|XBUILD_VERIFY|GV_PROBE|GEMM_XW_DIAG|H8_E2E|ATTN_XEMU|GDN_XEMU|MOE_RG_XEMU|XMX_Q8_TEST|MOE_XW8_TEST|XFILL_OOM_TEST|PLE_CHECK|CHECK_ROUTES)', 'tests', 'no'),
   @('^PP_PIPE_FAULT_TEST$', 'tests', 'no'),
   @('^WDDM_BUDGET_TEST$', 'tests', 'no'),
+  @('^XPLACE_SLOW_TEST$', 'tests', 'no'),
   @('^ZE_GROUP_(CHECK|H8_TEST)$', 'tests', 'no'),
   @('^ZE_GUARD$', 'tests', 'no'),  # (clrt.h: the buffers' guard zones, a write past an end)
   @('^MOE_XEMU$', 'tests', 'no'),  # (the B-series' expert tiles, DPAS emulated: gemm/strategies/expert.h)
@@ -92,7 +93,7 @@ $rules = @(
   @('^(GEMM_|IQ3S_TILE|RG_IMUL|W8_MINS|W8SB_|W8_RESIDENT|W8_PARTIAL_GB|W8_FAST|WIDE_ROWS)', 'the prompt GEMMs', 'yes'),
   @('^W8_ROWS$', 'the prompt GEMMs', 'yes'),
   @('^(TIGHT_SMALL|NO_GU_FLT|NO_QKV_FLT|NO_QZ_FLT|NO_QZAB16|GPREP_GRF|CT$)', 'the prompt GEMMs', 'yes'),
-  @('^(GEMV|GV|HEAD_Q|MT_STACK)', 'the generation GEMVs and the head', 'yes'),
+  @('^(GEMV|GV|HEAD_Q|MT_STACK|NORM_ONE)', 'the generation GEMVs and the head', 'yes'),
   @('^(ATTN_|FA_|QWEN_DSPLIT|QWEN_DS_S|QWEN_PS|KV8_PRECISE|KV_V4R|KV_V8R|ROPE_TAB)', 'attention', 'yes'),
   @('^(GDN_|CONV_GRF)', 'DeltaNet', 'yes'),
   @('^(MOE_|TP_RG_GU|NVFP4_FOLD)', 'the experts', 'yes'),
@@ -116,7 +117,7 @@ $rules = @(
   @('^SYSMAN_VRAM$', 'memory and the memory plan', 'no'),
   @('^PLE_WARM$', 'memory and the memory plan', 'no'),  # (the PLE table into the page cache)
   @('^(BATCH|NO_BATCH|ECOQOS|REPLAY|LOGITS_FULL|ZE_UNORDERED|PROMPT_CALL|PROMPT_YIELD_MS)', 'command submission', 'no'),
-  @('^(NO_KCACHE|KCACHE_GB|KERNEL_THREADS|VCVARS|ZE_KPROPS|GRF$|SPILL_REBUILD$)',
+  @('^(NO_KCACHE|KCACHE_GB|KERNEL_THREADS|KERNEL_TRIM|VCVARS|ZE_KPROPS|GRF$|SPILL_REBUILD$)',
     'the kernels'' build and cache', 'no'),
   # (above: GRF is the register-file sweep's test, KCACHE_GB the kernel cache on disk)
   @('^(DATA_DIR|MODEL_DIRS|JSON_PREFIX|JSON_FREE|JSON_FIRST|TOOL_CONSTRAINT)', 'the server and its files', 'no'),
@@ -208,6 +209,8 @@ $overrides["INK_Q16_XMX"] =
   "the default on 16-lane XMX since 2026-12-27 (Inkling 2 Mini's NVFP4 experts, bit for bit, checked at start), =0 off"
 $overrides["INK_MIX_BATCH"] =
   "the default on Alchemist and the 140T since 2026-12-27 (bit for bit; a B580 slower), =0 off"
+$overrides["INK_SUMS"] =
+  "on on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX (2026-12-28, bit for bit; A770 +4.2 %, B580 +4.0 %)"
 $overrides["INK_F32_AHEAD"] =
   "on with 16-lane XMX (2026-12-27, a B580 +2 %; bit for bit), off on Alchemist, whose A770 is slower with it"
 $overrides["W8_ROWS"] =
@@ -226,6 +229,9 @@ $overrides["GDN_AHEAD"] = ("on by default on the B-series for Qwen3.5 / 3.6 / 3.
   "opt-in elsewhere (16-lane XMX); not bit for bit")
 # (phase2/gdn-conv: the DeltaNet conv in the qkvz GEMV's epilogue, opt-in until measured per GPU kind)
 $overrides["GDN_CONV_EPI"] = "opt-in everywhere: slower on Xe-LPG (2026-12-05); the B-series to measure (bit for bit)"
+$overrides["GDN_SLOTS"] = "several chats' DeltaNet conv and recurrence in one launch each, bit for bit: " +
+  "the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since " +
+  "2026-12-28 (an A770 with 8 chats -9 % a step)"
 # (phase2/gdn-norm: gated_norm_quant in one token's gdn_recur, opt-in until measured per GPU kind)
 $overrides["GDN_NORM_EPI"] = "opt-in everywhere: flat on Xe-LPG (2026-12-07); the B-series to measure (bit for bit)"
 # (feat/moe-rg-kq: Q4_K / Q5_K experts through moe_rg, with their mins; KL-checked, opt-in until measured)
@@ -313,6 +319,8 @@ $overrides["HC_CNORM_VEC"] = "on on Xe-LPG (the laptop's 125H, Qwen4 4K prompt f
 $overrides["H8_SUMS"] = "the default on Xe-LPG since 2026-12-27 (H8's prompt GEMM on DP4a, bit for bit; " +
   "the laptop's 125H, Qwen3.5 4B pp4096 +4.7 %, one sum a token since 2026-12-28 " +
   "+6.4 % more), =0 off; =1 on the other GPUs without XMX to try"
+$overrides["KERNEL_TRIM"] = "on for every kind since 2026-12-29 (a kernel compiled without the other kernels of its " +
+  "files: a quicker first start, the same calculation); =0 off"
 $overrides["HC_CNORM_ILP"] = "the default on the B-series but the B70 since 2026-12-25 (bit for bit, the norm's sums " +
   "of all streams in one loop): =1 on, =0 off; the B70 to measure"
 $overrides["HC_CNORM_SLM"] = "opt-in everywhere (bit for bit, with HC_CNORM_VEC; slower on the laptop): the " +
@@ -327,6 +335,14 @@ $overrides["HC_UPMIX_2D"] = "the default on the B-series since 2026-12-23 (bit f
 $overrides["HC_UPMIX_X8"] = "the default on Alchemist since 2026-12-23 (#284, bit for bit, hc_upmix on 8-lane int8 " +
   "DPAS, 128 registers: 8 tokens fast Q8S/Q4S, 16 precise/Q8_0; =0 off, =2 emulates on 8-lane GPUs without XMX), " +
   "opt-in elsewhere"
+$overrides["HC_UPMIX_SEQ"] = "the default on Alchemist and the 140T / 130T with one int8 pass since 2026-12-28 (bit " +
+  "for bit, hc_upmix's products added one by one on 8-lane XMX; =0 off, =1 with two passes too: slower there)"
+$overrides["GV_REGS"] = "the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since 2026-12-28 " +
+  "(bit for bit, one token's Q8_0 and IQ4_NL products through gemv_v; =0 gemv)"
+$overrides["NORM_ONE"] = "the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since 2026-12-28 " +
+  "(bit for bit, a 1-8 row pass's norms read ahead and folded; =0 off)"
+$overrides["H8_ROWS"] = "0 is the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since " +
+  "2026-12-28 (bit for bit, rows nothing reads are not written; =1 writes them)"
 $overrides["HC_DOWN_AHEAD"] = "opt-in everywhere (bit for bit, one token's and a verification pass's hc_down1 with " +
   "its weights read first; the laptop 13 % slower): the B70 / B60 to measure, then the default where it wins"
 $overrides["HC_DEC"] = "the default on the B-series (3) and Alchemist (2) since 2026-12-25 " +
@@ -380,6 +396,8 @@ $overrides["MOE_ONE"] = "on in Qwen4's fast mode on a B580 and a B60, in its pre
   "as on the cards of the same lanes, else opt-in (KL-checked): the speed and KL on " +
   "each GPU kind decide"
 $overrides["MOE_ONE_RES"] = "with ARC_MOE_ONE: the experts' matrices that keep their weights' residual"
+$overrides["MOE_ONE_T8"] = "on on Alchemist and the iGPUs with 8-lane XMX since 2026-12-28 (bit for bit; an A770, " +
+  "Qwen4 balanced pp4096 +0.8 to +1.4 %); the 16-lane kinds and Xe-LPG to time"
 $overrides["OUTCH"] = "opt-in (accuracy only, at a cost; the 27B's KL): the owners' coding task tests decide"
 $overrides["GV_DEEP"] = "opt-in everywhere (bit for bit): the B60 to measure (gemv_probe's gvdeep rows), then the default where it wins"
 $overrides["GEMV_WIDE"] = "opt-in everywhere (bit for bit): the B60 to measure (gemv_probe's wide rows), then the default where it wins"

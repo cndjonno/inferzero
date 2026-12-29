@@ -172,8 +172,18 @@ __kernel void rmsnorm_quant(__global const float* x, int row_off, __global const
   const bool valid = m < M_valid;
   __global const float* xr = x + (size_t)(m + row_off) * K;
   float ss = 0.0f;
+#ifdef NQ_K
+  // (-DNQ_K=<K>, a pass of 1-8 rows, a work-group of 256: the row's reads all sent before the first is used, the same
+  //  sum in the same order)
+  float xs[NQ_K / 256];
+#pragma unroll
+  for (int j = 0; j < NQ_K / 256; ++j) xs[j] = xr[get_local_id(0) + j * 256];
+#pragma unroll
+  for (int j = 0; j < NQ_K / 256; ++j) ss += xs[j] * xs[j];
+#else
   if (valid)
     for (int i = get_local_id(0); i < K; i += get_local_size(0)) ss += xr[i] * xr[i];
+#endif
   ss = work_group_reduce_add(ss);
   const float r = rsqrt(ss / K + eps);
   const int lane = get_sub_group_local_id();
@@ -407,6 +417,75 @@ __kernel void post_norm_add(__global float* x, __global const float* t, __global
   const float r = rsqrt(ss / K + eps);
   for (int i = get_local_id(0); i < K; i += get_local_size(0)) xr[i] += tr[i] * r * w[i];
 }
+#ifdef PNA_K
+// post_norm_add for a pass of 1-8 rows (-DPNA_K=<K>), its reads sent before the first is used: grid (256 * G, M), local
+// (256, 1). Every work-group sums the whole row in post_norm_add's order (the same r) and adds its share of the row
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void post_norm_add_few(__global float* x, __global const float* t, __global const float* w, int K, float eps) {
+  const int m = get_group_id(1), l = get_local_id(0), g = get_group_id(0), G = get_num_groups(0);
+  __global const float* tr = t + (size_t)m * PNA_K;
+  __global float* xr = x + (size_t)m * PNA_K;
+  float ts[PNA_K / 256];
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j) ts[j] = tr[l + j * 256];
+  float ss = 0.0f;
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j) ss += ts[j] * ts[j];
+  ss = work_group_reduce_add(ss);
+  const float r = rsqrt(ss / K + eps);
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j)
+    if (j % G == g) xr[l + j * 256] += ts[j] * r * w[l + j * 256];
+}
+// post_norm_add and the rmsnorm_quant after it (weights w2, eps2) in one launch, a pass of 1-8 rows: one work-group of
+// 256 a row, the new residual row kept in local memory for the quantization. The same sums in the same order
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void post_norm_add_quant(__global float* x, __global const float* t, __global const float* w, int K, float eps,
+                                  __global const float* w2, float eps2, int M, __global char* aq, __global float* asc,
+                                  __global ushort* absum, int act32) {
+  const int m = get_group_id(1), l = get_local_id(0), lane = get_sub_group_local_id();
+  __global const float* tr = t + (size_t)m * PNA_K;
+  __global float* xr = x + (size_t)m * PNA_K;
+  __local float row[PNA_K];
+  float ts[PNA_K / 256], xs[PNA_K / 256], ws[PNA_K / 256];
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j) ts[j] = tr[l + j * 256];
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j) {
+    xs[j] = xr[l + j * 256];
+    ws[j] = w[l + j * 256];
+  }
+  float ss = 0.0f;
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j) ss += ts[j] * ts[j];
+  ss = work_group_reduce_add(ss);
+  const float r = rsqrt(ss / K + eps);
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j) {
+    xs[j] += ts[j] * r * ws[j];
+    xr[l + j * 256] = xs[j];
+    row[l + j * 256] = xs[j];
+  }
+  float s2 = 0.0f;
+#pragma unroll
+  for (int j = 0; j < PNA_K / 256; ++j) s2 += xs[j] * xs[j];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  s2 = work_group_reduce_add(s2);
+  const float r2 = rsqrt(s2 / K + eps2);
+  for (int s = get_sub_group_id(); s < PNA_K / 256; s += get_num_sub_groups()) {
+    const int base = s * 256 + 16 * lane;
+    const float16 xa = vload16(0, row + base), wa = vload16(0, w2 + base);
+    const float xv[16] = {xa.s0, xa.s1, xa.s2, xa.s3, xa.s4, xa.s5, xa.s6, xa.s7,
+                          xa.s8, xa.s9, xa.sa, xa.sb, xa.sc, xa.sd, xa.se, xa.sf};
+    const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7,
+                          wa.s8, wa.s9, wa.sa, wa.sb, wa.sc, wa.sd, wa.se, wa.sf};
+    float v[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = xv[i] * r2 * wv[i];
+    quant_store16(v, s, m, M, PNA_K, aq, asc, absum, act32);
+  }
+}
+#endif
 // (zero/engine_outch.h: a product's missing part, row m's kept value times the weight's column)
 __kernel void outch_add(__global float* C, int ldc, int c_off, __global const float* col, __global const float* kept,
                         int N) {
@@ -593,7 +672,9 @@ __kernel void rmsnorm_h8r(__global const float* x, int row_off, __global const f
     if (write_h)
 #pragma unroll
       for (int i = 0; i < 16; ++i) hout[(size_t)m * K + base + i] = v[i];
+#ifndef H8N_NOROWS  // (ARC_H8_ROWS=0: every product that reads this input takes the rotated rows)
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
+#endif
 #pragma unroll
     for (int i = 0; i < 16; ++i) rowv[base + i] = v[i];
   }
@@ -811,10 +892,25 @@ inline void gdn_conv_head1(__global const float* qkv, __global float* cstate, __
   vstore8(x, 0, cstate + (size_t)2 * C + c0);
 }
 // ---- gdn_conv_tok end
+#ifdef GDN_SLOTS  // (chat row sl's state among the kernel's arguments: s, S1 .. S7)
+#define GDN_SLOT_STATE(s, sl) \
+  if (sl) s = sl < 4 ? (sl == 1 ? S1 : sl == 2 ? S2 : S3) : sl < 6 ? (sl == 4 ? S4 : S5) : sl == 6 ? S6 : S7
+#endif
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void gdn_conv(__global const float* qkv, CSTATE_T cstate, __global const float* cw, int C,
-                       int nqk, int M_valid, float eps, __global float* out) {
+                       int nqk, int M_valid, float eps, __global float* out
+#ifdef GDN_SLOTS
+                       , CSTATE_T S1, CSTATE_T S2, CSTATE_T S3, CSTATE_T S4, CSTATE_T S5, CSTATE_T S6, CSTATE_T S7
+#endif
+                       ) {
+#ifdef GDN_SLOTS  // (a batched pass of one row a chat in one launch, dimension 1 the chat's row, as gdn_recur's below)
+  const int m0 = 0, sl = get_group_id(1), hg = get_global_id(0) / SG, lane = get_sub_group_local_id();
+  qkv += (size_t)sl * C;
+  out += (size_t)sl * C;
+  GDN_SLOT_STATE(cstate, sl);
+#else
   const int m0 = get_global_id(1) * CT, hg = get_global_id(0) / SG, lane = get_sub_group_local_id();
+#endif
   const int c0 = hg * 128 + lane * 8;
   if (m0 >= M_valid) return;
   // taps: cw [c][4], the 4 taps of channel c0 + i read where channel i's sum takes them (GDN_TAP below). (Before,
@@ -948,7 +1044,24 @@ __kernel void gdn_recur(__global const float* x, int C, __global const float* ab
                         , __global const float* gz, __global const float* gw, float geps, int gM, __global char* aq,
                         __global float* asc, __global ushort* absum, int act32, __global volatile int* gcnt
 #endif
+#ifdef GDN_SLOTS
+                        , __global float* S1, __global float* S2, __global float* S3, __global float* S4,
+                        __global float* S5, __global float* S6, __global float* S7
+#endif
                         ) {
+#ifdef GDN_SLOTS
+  // (-DGDN_SLOTS, ARC_GDN_SLOTS: a batched pass of one row a chat in one launch, dimension 1 the chat's row: its rows
+  //  of x, ab and o, its own state, in place. The same arithmetic: bit for bit a launch a chat. The row is the
+  //  group's number, one value a sub-group: from the global id every lane kept its own addresses, which spilled 608
+  //  bytes a thread. One token, so no next one is loaded)
+  const int sl = get_group_id(1);
+  M_valid = 1;
+  x += (size_t)sl * C;
+  ab += (size_t)sl * (1 + GDN_STEPS) * nv;
+  o += (size_t)sl * nv * GDN_VD;
+  GDN_SLOT_STATE(Sout, sl);
+  S = Sout;
+#endif
 #ifdef GNORM_EPI
   __local int gn_last;
   __local float gn_t[3][16];
@@ -1584,7 +1697,9 @@ __kernel void gated_norm_h8r(__global const float* o, __global const float* z, _
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = 0.0f;
     }
+#ifndef H8N_NOROWS  // (ARC_H8_ROWS=0: every product that reads this input takes the rotated rows)
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
+#endif
 #pragma unroll
     for (int i = 0; i < 16; ++i) rowv[base + i] = v[i];
   }

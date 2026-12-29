@@ -1,4 +1,4 @@
-// The switches and their defaults per GPU kind, and the presets (docs/xe2-tuning.md): every kind's measured choices,
+// The switches and their defaults per GPU kind, and the presets (docs/tuning.md): every kind's measured choices,
 // each in a section of its own:
 // - GPUs with XMX (Xe2 / Xe3: Arc B580, Pro B60 / B70 / B65, and the iGPUs with it: Lunar Lake, Panther Lake, Arrow
 //   Lake H): the xe2_ switches, on for every GPU that offers XMX (discrete cards, one or the multi-GPU shards, and

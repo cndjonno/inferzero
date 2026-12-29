@@ -213,7 +213,8 @@ $gsq35 = Join-Path $modelDir "Qwen3.6-35B-A3B-GSQ2-arc.gguf"
 $catalog = @($ArcModels) + @([pscustomobject]@{ key = "35b-gsq"; name = "Qwen3.6 35B-A3B 2-bit GSQ (converted)"
     repo = "ISTA-DASLab/Qwen3.6-35B-A3B-2Bit-GSQ"; gb = 12.6; files = @() })
 $ErrorActionPreference = "Continue"
-$listed = @(& (Join-Path $bin "serverz.exe") --list-models 2>$null | ConvertFrom-Json | ForEach-Object { $_ })
+$listed = @(Invoke-Utf8 { & (Join-Path $bin "serverz.exe") --list-models 2>$null } |
+    ConvertFrom-Json | ForEach-Object { $_ })
 $ErrorActionPreference = "Stop"
 # (in the Hugging Face cache, or anywhere the server finds the same file: a package in .inferzero\zero\models, a
 #  folder of model-dirs.txt; before, a 35B kept as a package was offered for download again)
@@ -300,7 +301,8 @@ if ($todo) {
 }
 # what the server finds, with each model's context for the current GPU memory (computed in seconds, remembered)
 $ErrorActionPreference = "Continue"
-$found = @(& (Join-Path $bin "serverz.exe") --list-models 2>$null | ConvertFrom-Json | ForEach-Object { $_ }) | Where-Object { $_.supported }
+$found = @(Invoke-Utf8 { & (Join-Path $bin "serverz.exe") --list-models 2>$null } |
+    ConvertFrom-Json | ForEach-Object { $_ }) | Where-Object { $_.supported }
 $ErrorActionPreference = "Stop"
 if ($found) {
   Write-Host "  The server finds:"

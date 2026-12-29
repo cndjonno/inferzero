@@ -633,7 +633,7 @@
   // The share of layer matrix `name` this shard holds, by T()'s rules (1: the model is not split, or the matrix is
   // whole on every shard). For plan_weights (engine_setup.h): it summed the whole model's matrices, so a split 27B
   // (~11 GB raw + ~26 GB W8) never kept its decoded weights, though a shard of 2 needs ~5.7 + ~13 GB (2026-11-13,
-  // docs/xe2-tuning.md section 13.1).
+  // docs/tuning.md section 9).
   // With rank -1 (the plan's): the largest share of every kind over the ranks, on every shard: the shards must all
   // decide alike, or the split's layout check (engine_tp.h) fails it over to one GPU (27B over 3: k-heads 6 / 6 / 4,
   // kv-heads 2 / 1 / 1; review of 2026-11-13). With a rank: that rank's own share (runz's per-block report).

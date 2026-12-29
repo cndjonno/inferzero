@@ -787,6 +787,7 @@
     if (!tp_on()) XCache::active() = xc_.get();
     XCache::on_gpu(&zrt::D(), xc_.get());
     XCache::install_hook();
+    xcache_placement_check(true);  // (before the RAM tier is fitted to it and the fill: both take the size it leaves)
     // fill the cache before the first request: the experts the last run had cached (or the first of every layer)
     // (multi-GPU: one state per GPU of the split, for its experts)
     xc_->state_path = xc_->st.path.substr(0, xc_->st.path.size() - 8) +
@@ -828,7 +829,7 @@
             xc_->cache_bytes / GiB, 100.0 * xc_->cache_bytes / all, all / GiB, xc_->slots(), xc_->stage_bytes / 1048576.0,
             stage_at, xc_->st.path.c_str());
     note_load_memory();
-    xcache_placement_check();
+    xcache_placement_check(true);  // (again, now that every piece is written)
   }
   // (2026-11-23, #45: a discrete card nearly full of buffers can get part of a large allocation placed in system memory
   //  by the driver without an error. hansong80's A770 under Windows, the 35B with 14.6 GiB of buffers on 16 GB:
@@ -836,7 +837,8 @@
   //  lines. Each 1 GiB piece of the expert cache is read here once, 64 MB of it, timed: the card's own memory reads
   //  186 GB/s or more (the A380 and up), PCIe ~20-30, so a piece under 64 GB/s is in system memory, and the run says
   //  how much, and what keeps it on the card. Discrete cards only, ~1 ms a GiB; ARC_XPLACE=0 skips it, =2 prints each
-  //  piece's rate)
+  //  piece's rate. Since 2026-12-28 (#283: two Pro B60s, 1.00 of 16.85 GiB) an automatic cache gives such pieces back
+  //  at load, xcache_placement_check)
   static int xplace_mode() {
     static const int mode = getenv("ARC_XPLACE") ? atoi(getenv("ARC_XPLACE")) : 1;
     return mode;
@@ -912,9 +914,15 @@
                     "shorter --ctx (or a smaller --expert-cache-gb on a MoE model) leaves the driver room for them (#93)\n",
                     nslow, n, slow / GiB, all / GiB, slow_min, fast_min < 1e29 ? fast_min : 0.0);
   }
-  void xcache_placement_check() {
+  // give_back (the load, no pass running): an automatic cache frees its pieces in system memory and goes on smaller, as
+  // the experts they held are faster from the RAM tier or in another's slot than read over PCIe at every use. Each GPU
+  // of a split for its own cache, whose size is its own already. A size set by hand gets the warning alone.
+  // (ARC_XPLACE_SLOW_TEST=N, a test: piece N, counted over the pools, is taken for one in system memory; on an iGPU
+  //  with ARC_XPLACE=2)
+  void xcache_placement_check(bool give_back = false) {
     const int mode = xplace_mode();
     if (mode == 0 || (zrt::integrated() && mode < 2) || opt.dry || !xc_) return;  // (=2 on an iGPU too: tests)
+    static const int slow_test = getenv("ARC_XPLACE_SLOW_TEST") ? atoi(getenv("ARC_XPLACE_SLOW_TEST")) : -1;
     cl_kernel k = cl_.kernel(rd_prog(), "rd_block");
     struct Rel { cl_kernel k; ~Rel() { clReleaseKernel(k); } } rel{k};
     cl_mem o = buf(64);
@@ -929,8 +937,30 @@
       for (size_t c = 0; c < P.chunks.size(); ++c) {
         const int kslots = std::min(per, P.n - (int)c * per);
         const size_t piece = (size_t)kslots * P.rec;
-        const double gbs = placement_rate(k, o, P.chunks[c], piece);
+        double gbs = placement_rate(k, o, P.chunks[c], piece);
+        if (gbs > 0 && slow_test == (int)pieces.size()) gbs = 1;
         if (gbs > 0) pieces.push_back({pi, c, piece, gbs}), top = std::max(top, gbs);
+      }
+    }
+    if (give_back && cache_auto() && (!zrt::integrated() || slow_test >= 0)) {
+      const uint64_t c0 = xc_->cache_bytes;
+      double at = 1e30;
+      for (size_t i = pieces.size(); i-- > 0;) {  // (from the last, so the numbers of the ones before stay)
+        Piece& q = pieces[i];
+        if (!placement_slow(q.gbs, top)) continue;
+        // (read once more: a piece Windows had only moved out for a moment is back on the card by now)
+        if (slow_test != (int)i)
+          q.gbs = std::max(q.gbs, placement_rate(k, o, xc_->pools[q.pool].chunks[q.c], q.bytes));
+        if (!placement_slow(q.gbs, top) || !xc_->drop_piece(q.pool, q.c)) continue;
+        at = std::min(at, q.gbs);
+        for (size_t j = i + 1; j < pieces.size() && pieces[j].pool == q.pool; ++j) --pieces[j].c;
+        pieces.erase(pieces.begin() + i);
+      }
+      if (xc_->cache_bytes < c0) {
+        gpu_bytes -= c0 - xc_->cache_bytes;
+        zlog::eprintf("inferzero: expert cache %.2f -> %.2f GiB: the driver had placed the rest in system memory "
+                      "(read at %.0f GB/s, the card's own memory at %.0f), given back (ARC_XPLACE=0: not checked)\n",
+                      c0 / GiB, xc_->cache_bytes / GiB, at, top);
       }
     }
     // (the MTP block's experts where they are pinned, pin_mtp_experts: a buffer of their own, in neither the pools nor

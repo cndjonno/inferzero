@@ -440,7 +440,7 @@ class Server {
       for (const Json& t : body["tools"].items()) tools = tools || t["function"]["name"].str() == "read_file";
       if (any) body.set("messages", files::expand_files(body["messages"], tools, eng_.ctx));
     }
-    // (special tokens written in user and tool contents, the files' text included: plain text, see defuse_contents;
+    // (special tokens written in the messages' contents, the files' text included: plain text, see defuse_contents;
     //  Muse Glimmer's template does it for every message, its esc(): "<|" becomes "< |", as Hugging Face renders it)
     if (!body["__raw_prompt"].is_string() && !glim_)
       body.set("messages", chatinput::defuse_contents(tok_, body["messages"]));

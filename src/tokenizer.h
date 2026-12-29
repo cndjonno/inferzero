@@ -5,6 +5,7 @@
 #include "unicode_case.h"
 #include "unicode_tables.h"
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <mutex>
 #include <queue>
@@ -207,18 +208,25 @@ class Tokenizer {
     size_t len = 0;
     return special_head(text, i) && special_at(text, i, len) >= 0 ? len : 0;
   }
-  // text in which encode() finds no special token: a zero-width space (U+200B) after the first sign of each one in
-  // it, so that it is read as plain text (a chat message's content: a user's text or a fetched web page cannot forge
-  // a turn, a tool response or an image placeholder). Text without one comes back unchanged.
-  std::string defuse_specials(const std::string& text) const {
+  // The mark defuse_specials() writes: two noncharacters (U+FDD0 U+FDD1, valid UTF-8 that no text holds). encode()
+  // takes it out, so the model reads the text as it was written. (Until 2026-12-29 a zero-width space, which the model
+  // saw: it copied it into files, and once took it for an attack)
+  static constexpr const char* kPlainMark = "\xEF\xB7\x90\xEF\xB7\x91";
+  // text in which encode() finds no special token: kPlainMark after the first sign of each one in it, so that it is
+  // read as plain text (a chat message's content: a user's text or a fetched web page cannot forge a turn, a tool
+  // response or an image placeholder). Text without one comes back unchanged. `turns`: only the control tokens (type
+  // 3), <think> and </think> left as they are (an assistant message, whose renderer looks for them)
+  std::string defuse_specials(const std::string& text, bool turns = false) const {
     std::string out;
     size_t start = 0;
     size_t len = 0;
     for (size_t i = 0; i < text.size(); ++i) {
       const size_t h = special_head(text, i);
-      if (h && special_at(text, i, len) >= 0) {
+      const int id = h ? special_at(text, i, len) : -1;
+      const bool keep = turns && id >= 0 && (types[id] != 3 || tokens[id] == "<think>" || tokens[id] == "</think>");
+      if (id >= 0 && !keep) {
         out.append(text, start, i + h - start);
-        out += "\xE2\x80\x8B";
+        out += kPlainMark;
         start = i + h;
       }
     }
@@ -646,8 +654,8 @@ class Tokenizer {
     if (ignore_merges_) {  // (llama.cpp: a word that is a token as a whole, text_to_token, before the merges)
       std::string whole;
       for (const auto& s : sym) whole += s;
-      const int id = token(whole);
-      if (id >= 0) { out.push_back(id); return; }
+      const auto it = token_id_.find(whole);  // (not a special token: plain text never becomes one)
+      if (it != token_id_.end()) { out.push_back(it->second); return; }
     }
     merge_symbols(sym);
     for (const auto& s : sym) {
@@ -707,6 +715,18 @@ class Tokenizer {
   }
 
   void encode_plain(const std::string& text, std::vector<int>& out) const {
+    if (text.empty()) return;
+    if (size_t at = text.find(kPlainMark); at != std::string::npos) {
+      std::string bare;
+      size_t from = 0;
+      for (; at != std::string::npos; from = at + strlen(kPlainMark), at = text.find(kPlainMark, from))
+        bare.append(text, from, at - from);
+      // (a mark that taking one out has put together stays: read as the characters it is)
+      return encode_words(bare.append(text, from, std::string::npos), out);
+    }
+    encode_words(text, out);
+  }
+  void encode_words(const std::string& text, std::vector<int>& out) const {
     if (text.empty()) return;
     if (spm_) return encode_spm(text, out);
     std::vector<uint32_t> cps;

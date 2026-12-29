@@ -522,10 +522,11 @@
     if (!ink && !lat && Fs > 0) {  // (Inkling: no shared expert; empty shared-expert shards skip the whole path)
       int a32 = 1;
       if (!swq_ran) {
-        set_args(k_swiglu_, 0, gu, Fs, Mp, T, aq_, asc_, absum_, a32, fused);
+        const cl_kernel k = few_rows(k_swiglu_few_, k_swiglu_, T);
+        set_args(k, 0, gu, Fs, Mp, T, aq_, asc_, absum_, a32, fused);
         size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
-        if (wide_rows(T)) run_rows_wide("swiglu_quant", k_swiglu_, Fs, T);
-        else run("swiglu_quant", k_swiglu_, 2, gws, lws);
+        if (wide_rows(T)) run_rows_wide("swiglu_quant", k, Fs, T);
+        else run("swiglu_quant", k, 2, gws, lws);
       }
       // (ARC_MOE_GU_SWQ: the gate / up launch wrote the shared down's input past the FFN input; read there)
       struct SwqIn {

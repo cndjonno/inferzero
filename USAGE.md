@@ -423,7 +423,7 @@ issue #37). With several cards it runs one model over them:
 - If a GPU hangs, `/health` answers 503 with `"status": "error"` until a restart, and so do new chat requests, at
   once and before anything streams (#242). 503 with `"loading"` or `"compiling"` is a model switch: wait, no restart.
 
-What to measure on such a card, and the switches: [docs/xe2-tuning.md](docs/xe2-tuning.md). The split and its
+What to measure on such a card, and the switches: [docs/tuning.md](docs/tuning.md). The split and its
 failsafes: [docs/multi-gpu.md](docs/multi-gpu.md).
 
 ## 4. Web UI and other apps

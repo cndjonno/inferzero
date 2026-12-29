@@ -15,12 +15,14 @@
   engine checks that at start before it uses them: every weight layout on random data, launched as the engine
   launches them (split-K, accumulate, fused SwiGLU, the mixture-of-experts tiles); a kernel that fails to build or
   differs keeps DP4a (`ARC_NO_XMX=1`: off).
-- **H8 prompt GEMMs on XMX** (`zero/engine_h8.h`, `kernels/rot.cl`, `h8.cl`, `gemm_xw.cl` / `gemm_xw8.cl`): on GPUs
-  with XMX the Qwen dense models' prompt GEMMs rotate weights and activations by a Walsh-Hadamard transform and
-  quantize them to int8 with one scale per column and per token, so the scales are applied once at the end of K.
-  A sub-group holds a wide tile (32 tokens x 64 columns on 16 lanes, 32 x 16 on 8), checked at start bit for bit
-  against the reference GEMM. On by default on the B-series and the 16-lane iGPUs (B390), and in the Arc 140T preset
-  (the 140T, Alchemist cards); the defaults per GPU kind: [xe2-tuning.md](xe2-tuning.md).
+- **H8 prompt GEMMs on XMX** (`zero/engine_h8.h`, `zero/gemm/strategies/h8_wide.h`, `zero/gemm/h8_dense.h`,
+  `kernels/rot.cl`, `h8.cl`, `gemm_xw.cl` / `gemm_xw8.cl`): weights and activations are rotated by a Walsh-Hadamard
+  transform and quantized to int8 with one scale per column and per token, applied once at the end of K. It covers
+  Qwen dense models (not Qwen3 dense), and with `ARC_H8_DENSE` the larger dense prompt products of Qwen4, Inkling 2
+  and Qwen3.6 35B-A3B (Fast and Balanced only, not Precise). A sub-group holds 32 x 64 on 16 lanes (64 x 32 on
+  BMG-G21) and 32 x 32 through local memory where it fits on 8 lanes (else 32 x 16), checked at start bit for bit
+  against the reference GEMM. On by default on GPUs with XMX, with a DP4a form on Xe-LPG iGPUs; exceptions and
+  per-kind defaults are in [tuning.md](tuning.md).
 - **Just-in-time weight decoding.** Every GGUF quant type is decoded into W8 on the GPU: IQ/K types without
   block minimums losslessly; types with minimums (Q2_K/Q4_K/Q5_K) are requantized to signed int8 with a per-16/32
   scale (adds ~1/10 of their own quantization noise; +0.05% perplexity on Qwen3.5-4B), which lets them use the
@@ -162,7 +164,7 @@ tools/      server.cpp (the HTTP API, built by zero/serverz.cpp) with server_cac
             convert_gsq.cpp (ISTA GSQ checkpoint -> GGUF), zero_recorder.cpp, tok_test.cpp, chat_render.cpp, gguf_dump.cpp, clinfo.cpp
 bench/      micro-benchmarks (gemv_bench, attn_dec_bench, attn_bench, bw_bench, gpu_bench, membw_probe, xw_peak, ...),
             run_bench.ps1 (comparison with llama.cpp), website_bench.ps1 / .sh (the website's numbers),
-            prompt_bench.ps1, review_data.ps1 (review data); gpu_sweep.ps1 / .sh (every setting, tile and drafting mode on any GPU) /
+            prompt_bench.ps1; gpu_sweep.ps1 / .sh (every setting, tile and drafting mode on any GPU) /
             f33_sweep.ps1 / gemv_probe.ps1 / replay_probe.cpp (settings and launch costs to
             measure on a discrete card)
 scripts/    zero-server.ps1 (server in the background), zero-launcher.ps1 (launcher window, zero-launcher.cmd) with
@@ -173,8 +175,8 @@ docker/     Dockerfile (Ubuntu 24.04, Intel's GPU runtime, a release's Linux pac
             (Intel's GPU device plugin), entrypoint.sh (run on Unraid; Kubernetes not tested yet: docs/install.md)
 tests/      run_tests.ps1, fail_inject.ps1, the unit tests (test_*.cpp) and their reference data
 webui/      index.html (chat, files and documents, terminal, web search tools, Talk voice mode)
-docs/       before-after.md (every change, before / after, accuracy), review.md (results), speed-progress.md
-            (speed by date), lessons-intel-arc-igpu.md, xe2-tuning.md (GPUs with XMX), multi-gpu.md, linux-port.md,
+docs/       before-after.md (every change, before / after, accuracy), tuning.md (every switch, defaults per GPU
+            kind, lessons), multi-gpu.md, linux-port.md,
             logging.md, install.md, flash-next-spec.md, deepseek41-spec.md, npu-experiment.md (the NPU next to the
             GPU), qwen3-asr.md + whisper-native.md (speech to text), the plan
             (plan-2026-11-30.md), archive/ (arcinferzero-log.md,

@@ -21,7 +21,7 @@ The output adds:
 
 ## The switches
 
-Environment variables, read once per process (the one-GPU switches: [xe2-tuning.md](xe2-tuning.md)).
+Environment variables, read once per process (the one-GPU switches: [tuning.md](tuning.md)).
 
 | Switch | Default | What it does |
 |---|---|---|
@@ -161,23 +161,29 @@ between two GPUs per chunk or token.
   35B-A3B UD-IQ4_XS, precise and fast, cuts 20 / 20, 39 / 1 and 37 / 3; the contributor's runs added three stages,
   `serverz --slots 2` and saved states. Two A770s, one on a PCIe 3.0 x4 slot: generation 16.9 tok/s with the tensor
   split, 42.0 with the layer split (the contributor's numbers).
-- **Pipelined prompts (`ARC_PP_PIPE=1`, opt-in, 2026-12-26, #319, #320 by lact-lab):** with a split whose stages hold
-  all their experts, each stage runs the prompt's chunks at its own pace, one worker thread a stage but the last. Between
-  two stages are two host buffers: a stage waits only for its next chunk's rows, or for a free buffer. The logits are
-  the serial path's bit for bit. A 16K prompt of Qwen4 +50 % on two A770s, +34 % on a B580 with an A770
-  (docs/before-after.md).
-  - **Memory:** two buffers between each two stages, a hand-off piece's rows each (one chunk, or at least 2,048 rows
-    for dense just-in-time weights with `--chunk` below 2,048): 256 MiB a pair for Qwen4 and 160 MiB for Qwen3.8 27B
-    at 4,096 rows (80 MiB at `--chunk` 2,048 / 1,024 / 512); the serial path's one buffer holds the whole prompt's.
-    An allocation that fails is logged, and the prompt runs serially.
-  - **Serial as before:** an expert cache that does not hold every expert, dense models with just-in-time weights
-    when the prompt is shorter than 1.25 pieces (e.g. under 5,120 tokens at 4,096 or 2,560 at 2,048 / 1,024 / 512)
-    or the layer-major segment is below 2,048 tokens, DFlash2 drafters, `ARC_TP_SIM=1`. The start's log says which.
-  - **Several `--slots`:** a call takes up to 8 chunks while no other conversation runs, and a request that arrives waits
-    for its end. Beside another conversation a call is one chunk, which runs serially; with `ARC_PROMPT_CALL=N`
-    it is N tokens, at most 8 chunks, and pipelined. Where the server reads prompts in calls of 8,192 tokens
-    (just-in-time weights) it is at most 8 chunks without the switch too.
-  - **A cancel** stops the first stage's next chunk; the chunks begun go through every stage, so all stop at one place.
+- **Pipelined prompts (`ARC_PP_PIPE=1`, opt-in, 2026-12-26, #319, #320 by lact-lab):** each stage runs the prompt's
+  pieces at its own pace, one worker thread a stage but the last. Between two stages are two host buffers: a stage
+  waits only for its next piece's rows, or for a free buffer. The logits are the serial path's bit for bit. A 16K
+  prompt of Qwen4 +50 % on two A770s, +34 % on a B580 with an A770; partial expert caches (e.g. Flash Next 51 GB) hand
+  off `lm_seg_` segments (+22-26 % at 16-24K on two A770s, +15-22 % with the experts read from the SSD;
+  docs/before-after.md).
+  - **Memory:** two buffers between each two stages, a hand-off piece's rows each (one chunk, at least 2,048 rows for
+    dense just-in-time weights with `--chunk` below 2,048, or `lm_seg_` rows for a partial expert cache): 256 MiB a
+    pair for Qwen4 at 4,096 rows (512 MiB at 8,192), 160 MiB for Qwen3.8 27B at 4,096 rows (80 MiB at `--chunk` 2,048 /
+    1,024 / 512), 640 MiB for Flash Next at 8,192 rows; the serial path's one buffer holds the whole prompt's. An
+    allocation that fails is logged, and the prompt runs serially.
+  - **Serial as before:** dense models with just-in-time weights when the prompt is shorter than 1.25 pieces (e.g.
+    under 5,120 tokens at 4,096 or 2,560 at 2,048 / 1,024 / 512) or the layer-major segment is below 2,048 tokens,
+    partial expert caches up to one `lm_seg_` segment (e.g. <= 8,192 on Flash Next / Qwen4), DFlash2 drafters,
+    `ARC_TP_SIM=1`. The start's log says which.
+  - **Several `--slots`:** a call takes up to 8 chunks while no other conversation runs (2 pieces for a partial expert
+    cache, e.g. 16,384 tokens on Flash Next, to bound the wait), and a request that arrives waits for its end. Beside
+    another conversation a call is one chunk (or one `lm_seg_` segment on just-in-time models), which runs serially;
+    with `ARC_PROMPT_CALL=N` it is N tokens, at most 8 chunks, and pipelined. Where the server reads prompts in calls
+    of 8,192 tokens (just-in-time weights) it is at most 8 chunks without the switch too.
+  - **A cancel** stops the first stage's next piece; the pieces begun go through every stage, so all stop at one place
+    (with a partial expert cache, up to two `lm_seg_` pieces can drain: on two A770s, Flash Next took 35-62 s to serve
+    the next request after a cancel vs 11-39 s serial).
   - **The server** takes its prompt checkpoints at the same points, so an edited message resumes from the same places.
 - **Not yet:**
   - saved prompts and sessions in the server (as with the tensor split);
@@ -185,7 +191,7 @@ between two GPUs per chunk or token.
   - a `--ctx` above the largest that fits, with host RAM as the second tier (the experts first, then dense weights);
     CPU experts per stage by its cache share or link (QUEUE, the layer split's memory plan);
   - the hand-off GPU to GPU (it goes through host memory now, ~20 KB a token for the 27B);
-  - prompts pipelined with experts read from RAM, and two requests in flight (QUEUE, L2-L5).
+  - two requests in flight (QUEUE, L3-L5).
 
 ## How it is split
 
