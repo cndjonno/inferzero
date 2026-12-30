@@ -7,7 +7,7 @@
 // ARC_HC_UPMIX=1 / 0, else the kind's default (gemm::GpuDefaults::hc_upmix); =8 / 16 / 32: on, with so many tokens a
 // sub-group (else gemm::GpuDefaults::hc_upmix_tm when > 0).
 // the work-group's sub-groups along y (16 tokens each, sharing their columns' weights in L1): ARC_HC_UPMIX_WGY=1 / 2 /
-// 4 / 8 / 16, else the kind's (gemm::GpuDefaults::hc_upmix_wgy): 16 on Xe-LPG (256 threads a work-group, 256 tokens;
+// 4 / 8 / 16, else the kind's (gemm::GpuDefaults::hc_upmix_wgy): 16 on Xe-LPG (256 work-items a work-group (16 sub-groups of 16 lanes), 256 tokens;
 // bit for bit: Qwen4 4k prompt hc_upmix 648 / 634 -> 479 / 469 ms), 4 elsewhere
 int hc_upmix_wgy() const {
   static const int e = [] {
