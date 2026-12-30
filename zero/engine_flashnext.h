@@ -856,6 +856,7 @@
         getenv("ARC_PLE_AHEAD") ? atoi(getenv("ARC_PLE_AHEAD")) != 0 : gemm_defaults().ple_ahead;
     if (!has_ple() || T <= 0) return;
     if (!ahead_on || !batch_.empty() || (size_t)T * hp.n_embd > ple_host2_.size()) {
+      ple_ahead_valid_ = false;
       try {
         ple_ahead_ = std::async(std::launch::async, [this, tk = std::vector<int>(tokens - 2, tokens + T), T] {
           plat::prefetch_rows(ple_addr(tk.data() + 2, T, tk[1], tk[0]), ple_table_->nbytes / ple_table_->dims[1]);
