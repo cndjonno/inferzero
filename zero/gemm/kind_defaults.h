@@ -612,7 +612,7 @@ struct GpuDefaults {
   // hc_down2's tokens a sub-group (-DHD_TM=8 / 16, ARC_HC_DOWN2_TM; set in defaults_for): 8 on Xe-LPG
   // (0 bytes spill at 256 registers, twice the work-groups), 16 elsewhere
   int hc_down2_tm = 16;
-  // hc_down2's sub-groups along y (ARC_HC_DOWN2_WGY; set in defaults_for): 16 on Xe-LPG (256 threads a work-group,
+  // hc_down2's sub-groups along y (ARC_HC_DOWN2_WGY; set in defaults_for): 16 on Xe-LPG (256 work-items a work-group (16 sub-groups of 16 lanes),
   // their columns' weights shared in L1), 1 elsewhere
   int hc_down2_wgy = 1;
   // one token's expert gate / up with its superblock loop unrolled (decode_moe.cl -DMOE_NSB, ARC_MOE_T1_AHEAD; set
