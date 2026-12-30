@@ -2508,7 +2508,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   //  reads; its attention ran and wrote the cache. Bit for bit the same final logits; skipped only on full stages)
   bool last_ffn_skip_ = false;
   // (one place for both prompt orders and their guards: the last layer of a non-final chunk writes only its KV / QSA
-  //  cache; MTP, DFlash2, debug rows, batching, ARC_MOE_SEG and partial stages keep the full last layer)
+  //  cache; MTP, DFlash2, debug rows, batching and partial stages keep the full last layer)
   bool last_prompt_chunk_skip(bool last_chunk) const {
     return hp.hc && hp.moe && !hp.ds41 && !hp.inkling && !last_chunk && !mtp_block_ && !dfl_ && !dbg_rows &&
            pp_first() && pp_last() && batch_.empty();
