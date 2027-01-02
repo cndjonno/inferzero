@@ -717,11 +717,157 @@
     }
     return a;
   }
+  // The PLE table's rows through the OS file cache instead of the file mapping (Windows, 2027-01-01): a random read
+  // of a mapped file faults its page into the process one at a time (0.2 ms a page on this machine, and far more when
+  // the table does not fit the standby cache: 70 ms a token in a --prof-gen run, one step 1.1 s); ReadFile out of the
+  // mapped file's handle through the cache is ~2 us a row warm and hides the drive's latency with up to 64 reads in
+  // flight. Bit for bit the same rows and dequant_row. The mapping and its prefetch stay as the fallback (Linux,
+  // a file that cannot be opened, a row wider than a page).
+#ifdef _WIN32
+  struct PleReader {
+    static constexpr int kSlots = 64;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    HANDLE ev[kSlots] = {};
+    OVERLAPPED ov[kSlots] = {};
+    DWORD want[kSlots] = {}, got_sync[kSlots] = {};
+    bool sync_done[kSlots] = {}, sync_ok[kSlots] = {};
+    uint8_t* buf[kSlots] = {};
+    uint64_t base = 0;
+    size_t rowb = 0;
+    bool open(const std::string& path) {
+      h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                      OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+      if (h == INVALID_HANDLE_VALUE) return false;
+      for (int i = 0; i < kSlots; ++i) {
+        ev[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        buf[i] = (uint8_t*)plat::page_alloc(4096);
+        if (!ev[i] || !buf[i]) return false;
+      }
+      return true;
+    }
+    // 1: pending on its event; 0: done now (sync_ok / got_sync); -1: failed
+    int start(int s, uint64_t off, size_t n) {
+      ZeroMemory(&ov[s], sizeof ov[s]);
+      ov[s].Offset = (DWORD)off;
+      ov[s].OffsetHigh = (DWORD)(off >> 32);
+      ov[s].hEvent = ev[s];
+      ResetEvent(ev[s]);
+      want[s] = (DWORD)n;
+      DWORD got = 0;
+      if (ReadFile(h, buf[s], (DWORD)n, &got, &ov[s])) {
+        sync_done[s] = true, sync_ok[s] = true, got_sync[s] = got;
+        return 0;
+      }
+      const DWORD e = GetLastError();
+      if (e == ERROR_IO_PENDING) {
+        sync_done[s] = false;
+        return 1;
+      }
+      sync_done[s] = true, sync_ok[s] = false, got_sync[s] = 0;
+      return -1;
+    }
+    bool finish(int s) {
+      if (sync_done[s]) return sync_ok[s] && got_sync[s] == want[s];
+      DWORD got = 0;
+      if (!GetOverlappedResult(h, &ov[s], &got, FALSE)) return false;
+      return got == want[s];
+    }
+    int wait_any(const int* slots, int n) {
+      HANDLE evs[kSlots];
+      for (int i = 0; i < n; ++i) evs[i] = ev[slots[i]];
+      const DWORD w = WaitForMultipleObjects((DWORD)n, evs, FALSE, INFINITE);
+      if (w >= WAIT_OBJECT_0 + (DWORD)n) return -1;
+      return (int)(w - WAIT_OBJECT_0);
+    }
+    void close() {
+      for (int i = 0; i < kSlots; ++i) {
+        if (h != INVALID_HANDLE_VALUE) CancelIoEx(h, &ov[i]);
+        if (ev[i]) CloseHandle(ev[i]), ev[i] = nullptr;
+        if (buf[i]) plat::page_free(buf[i], 4096), buf[i] = nullptr;
+      }
+      if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+      h = INVALID_HANDLE_VALUE;
+    }
+  };
+  std::unique_ptr<PleReader> ple_reader_;
+#endif
+  // (the table's mapped bytes -> the reader's handle: Windows only, rows of <= 4 KB)
+  void ple_reader_init() {
+#ifdef _WIN32
+    if (!ple_table_ || !ple_table_->dims.size() || ple_table_->dims[1] == 0) return;
+    std::string file;
+    uint64_t off = 0;
+    const size_t prb = (size_t)(ple_table_->nbytes / ple_table_->dims[1]);
+    if (!f_.locate(ple_table_->data, ple_table_->nbytes, file, off) || prb == 0 || prb > 4096) return;
+    auto r = std::make_unique<PleReader>();
+    if (!r->open(file) || !r->h) return;
+    r->base = off;
+    r->rowb = prb;
+    ple_reader_ = std::move(r);
+#endif
+  }
+  void ple_reader_close() {
+#ifdef _WIN32
+    if (ple_reader_) ple_reader_->close();
+    ple_reader_.reset();
+#endif
+  }
   // those rows into ple_host_ rows r0 .. (asked for in one list first: prefetch_rows, 2026-12-13)
   void ple_rows(const int* tokens, int T, int p0, int p1, int r0) {
     const int nh = (hp.ple_ng - 1) * hp.ple_per, dim = hp.ple_dim, E = hp.n_embd;
     const std::vector<const uint8_t*> a = ple_addr(tokens, T, p0, p1);
-    plat::prefetch_rows(a, ple_table_->nbytes / ple_table_->dims[1]);
+    const size_t prb = ple_table_->nbytes / ple_table_->dims[1], total = (size_t)T * nh;
+#ifdef _WIN32
+    if (ple_reader_ && prb == ple_reader_->rowb) {
+      PleReader& R = *ple_reader_;
+      auto deq = [&](size_t idx, const uint8_t* row) {
+        const int t = (int)(idx / nh), h = (int)(idx % nh);
+        dequant_row(ple_table_->type, row, dim, &ple_host_[(size_t)(r0 + t) * E + (size_t)h * dim]);
+      };
+      int active[PleReader::kSlots];
+      int nactive = 0;
+      size_t next = 0;
+      size_t slot_idx[PleReader::kSlots] = {};
+      auto pump = [&](int s) {
+        while (next < total) {
+          const size_t idx = next++;
+          const uint64_t off = R.base + (uint64_t)(a[idx] - ple_table_->data);
+          const int st = R.start(s, off, prb);
+          if (st == 1) {
+            slot_idx[s] = idx;
+            active[nactive++] = s;
+            return;
+          }
+          if (st == 0 && R.finish(s)) deq(idx, R.buf[s]);
+          else deq(idx, a[idx]);  // (a failed read: the mapping's own bytes, as before)
+        }
+      };
+      for (int s = 0; s < PleReader::kSlots; ++s) pump(s);
+      while (nactive > 0) {
+        const int ai = R.wait_any(active, nactive);
+        if (ai < 0) {  // (cancel what is in flight, then the mapping's bytes)
+          for (int i = 0; i < nactive; ++i) {
+            const int s = active[i];
+            CancelIoEx(R.h, &R.ov[s]);
+            DWORD got = 0;
+            GetOverlappedResult(R.h, &R.ov[s], &got, TRUE);
+            deq(slot_idx[s], a[slot_idx[s]]);
+          }
+          while (next < total) deq(next++, a[next - 1]);
+          nactive = 0;
+          break;
+        }
+        const int s = active[ai];
+        const size_t idx = slot_idx[s];
+        active[ai] = active[--nactive];
+        if (R.finish(s)) deq(idx, R.buf[s]);
+        else deq(idx, a[idx]);
+        pump(s);
+      }
+      return;
+    }
+#endif
+    plat::prefetch_rows(a, prb);
 #pragma omp parallel for if (T > 16)
     for (int t = 0; t < T; ++t)
       for (int h = 0; h < nh; ++h)
