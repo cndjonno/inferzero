@@ -1,6 +1,7 @@
 // The model catalog (the Hugging Face cache and extra folders), DFlash2 drafters, --ctx auto, --list-models.
 #include <charconv>  // (std::from_chars: cached_ctx)
 #include "../src/ctx_row.h"
+#include "model_dirs.h"
 // Included by tools/server.cpp only, at the place it was cut from (after class Server); not a header of its
 // own. Split out of tools/server.cpp unchanged on 2026-10-24 (QUEUE item 11).
 
@@ -92,7 +93,7 @@ static std::string hf_hub_dir() {
 }
 // extra model folders (e.g. a second drive): ARC_MODEL_DIRS (';'-separated) and %USERPROFILE%\.inferzero\model-dirs.txt
 // (one folder per line, '#' comments); each in the Hugging Face cache layout, with .gguf files directly in it, or
-// anywhere in its subfolders (the whole tree is searched: the folders added in the launcher, 2026-12-30)
+// up to 4 levels deep in its subfolders (tools/model_dirs.h, the folders added in the launcher, 2026-12-30)
 static std::vector<std::string> extra_model_dirs() {
   std::vector<std::string> extra;
   auto add = [&](std::string d) {
@@ -282,10 +283,10 @@ static std::string models_fingerprint() {
   auto add = [&](const fs::path& p) {
     if (p.extension() == ".gguf") fp += p.string() + "|" + std::to_string(fs::file_size(p, ec)) + "\n";
   };
-  // (the folders as deep as scan_models reads them: loose files, plain folders one level in the Hugging Face cache
-  //  and the whole tree in the extra model folders; models--*\snapshots all the way; the packages folder, whose new
+  // (the folders as deep as scan_models reads them: loose files and plain folders one level in the Hugging Face
+  //  cache; extra folders use extra_model_files, the same walk as scan_models; the packages folder, whose new
   //  package was not seen until a restart; self audit 2026-11-19)
-  auto walk = [&](const fs::path& dir, bool deep) {
+  auto walk = [&](const fs::path& dir) {
     if (dir.empty()) return;
     for (const auto& d : dir_list(dir)) {
       if (!d.is_directory(ec)) {
@@ -293,15 +294,16 @@ static std::string models_fingerprint() {
         continue;
       }
       if (d.path().filename().string().rfind("models--", 0) != 0) {
-        for (const auto& e : dir_list(d.path(), deep)) add(e.path());
+        for (const auto& e : dir_list(d.path())) add(e.path());
         continue;
       }
       for (const auto& e : dir_list(d.path() / "snapshots", true)) add(e.path());
     }
   };
-  if (const std::string hub = hf_hub_dir(); !hub.empty()) walk(hub, false);
+  if (const std::string hub = hf_hub_dir(); !hub.empty()) walk(hub);
   for (const auto& d : extra_model_dirs())
-    if (folder_reachable(fs::path(d)) == 1) walk(fs::path(d), true);
+    if (folder_reachable(fs::path(d)) == 1)
+      for (const auto& f : extra_model_files(fs::path(d))) add(f.path);
   for (const auto& e : dir_list(fs::path(app_dir()) / "models")) add(e.path());
   for (const auto& d : dir_list(zpack::packages_dir()))
     if (d.is_directory(ec)) add(d.path() / (d.path().filename().string() + ".gguf"));
@@ -361,41 +363,26 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
     return k == std::string::npos || k < 6 || f.compare(k - 5, 5, "00001") == 0;
   };
   std::error_code ec;
-  // a Hugging Face cache layout (models--org--repo\snapshots\<rev>\...), plain folders of .gguf files beside it (a
-  // copied model); in extra folders also loose .gguf files
-  auto scan_hub = [&](const fs::path& dir, int prio) {
+  // the Hugging Face cache (models--org--repo\snapshots\<rev>\...), and plain folders one level deep (a copied model)
+  auto scan_hub = [&](const fs::path& dir) {
     for (const auto& d : dir_list(dir)) {
       const std::string dn = d.path().filename().string();
-      if (prio > 0 && is_model(d.path()) && d.is_regular_file(ec)) {
-        cands.push_back({"local/" + d.path().stem().string(), dn, d.path(), d.last_write_time(ec), prio});
-        continue;
-      }
       if (!d.is_directory(ec)) continue;
       if (dn.rfind("models--", 0) != 0) {  // a plain folder of .gguf files (a copy, a manual download)
-        if (prio > 0) {
-          // (an extra model folder added in the launcher: its whole tree, so a model under <added>\org\repo\... is
-          //  found too; named after the folder it lies in relative to the added one)
-          for (const auto& e : dir_list(d.path(), true))
-            if (is_model(e.path()) && e.is_regular_file(ec)) {
-              std::string rel = e.path().parent_path().lexically_relative(dir).generic_string();
-              if (rel.empty() || rel == ".") rel = dn;
-              cands.push_back({"local/" + rel, e.path().filename().string(), e.path(), e.last_write_time(ec), prio});
-            }
-        } else {
-          for (const auto& e : dir_list(d.path()))  // (the Hugging Face cache: one level deep)
-            if (is_model(e.path()) && e.is_regular_file(ec))
-              cands.push_back({"local/" + dn, e.path().filename().string(), e.path(), e.last_write_time(ec), prio});
-        }
+        for (const auto& e : dir_list(d.path()))  // (the Hugging Face cache: one level deep)
+          if (is_model(e.path()) && e.is_regular_file(ec))
+            cands.push_back({"local/" + dn, e.path().filename().string(), e.path(), e.last_write_time(ec), 0});
         continue;
       }
       std::string name = dn.substr(8);
       const size_t sep = name.find("--");
       if (sep != std::string::npos) name.replace(sep, 2, "/");
       for (const auto& e : dir_list(d.path() / "snapshots", true))
-        if (is_model(e.path())) cands.push_back({name, e.path().filename().string(), e.path(), e.last_write_time(ec), prio});
+        if (is_model(e.path()))
+          cands.push_back({name, e.path().filename().string(), e.path(), e.last_write_time(ec), 0});
     }
   };
-  if (!hub.empty()) scan_hub(hub, 0);
+  if (!hub.empty()) scan_hub(hub);
   if (!only.empty()) {
     const fs::path p(only);
     cands.push_back({"local/" + p.stem().string(), p.filename().string(), p, fs::last_write_time(p, ec)});
@@ -403,8 +390,16 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
     int prio = 1;
     for (const auto& d : extra_model_dirs()) {
       const int r = folder_reachable(fs::path(d));
-      if (r == 1) scan_hub(fs::path(d), prio);
-      else if (r == 0) zlog::eprintf("model folder %s did not answer within 2 s (drive asleep or hung?): skipped\n", d.c_str());
+      if (r == 1) {
+        // (the added folder's whole tree through 4 levels, and a models-- folder below keeps its usual name)
+        for (const auto& f : extra_model_files(fs::path(d))) {
+          std::error_code e;
+          if (is_model(f.path) && fs::is_regular_file(f.path, e))
+            cands.push_back({f.name, f.path.filename().string(), f.path, fs::last_write_time(f.path, e), prio});
+        }
+      } else if (r == 0) {
+        zlog::eprintf("model folder %s did not answer within 2 s (drive asleep or hung?): skipped\n", d.c_str());
+      }
       ++prio;
     }
   }

@@ -245,6 +245,7 @@ Unit "a cached kernel file without its kernel (#125)" .\bin\test_kcache.exe @() 
 Unit "the program and its kernel files belong together (#125)" .\bin\test_kernels_sum.exe @() "ALL OK"
 Unit "a saved system prompt belongs to the build that made it (#125)" .\bin\test_state_key.exe @() "ALL OK"
 Unit "serverz's kernel and web UI folders: the program's own first" .\bin\test_find_dir.exe @() "ALL OK"
+Unit "added model folders: 4 levels, models-- names, entry cap" .\bin\test_model_dirs.exe @() "ALL OK"
 Unit "a card's PCIe link, and the number a GPU order gives it" .\bin\test_pcie_link.exe @() "ALL OK"
 Unit "experts in ordinary RAM (#131)" .\bin\test_plain_tier.exe @() "ALL OK"
 Unit "the RAM tier's room and its runtime guard (PR #100's numbers)" .\bin\test_xram_plan.exe @() "ALL OK"
