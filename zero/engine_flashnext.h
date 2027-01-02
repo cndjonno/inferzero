@@ -653,6 +653,7 @@
         if (one) mx = std::max(mx, d);
       }
     } acc{hst_ple_ms_, hst_ple_max1_ms_, T == 1, h0};
+    if (batch_.empty()) ple_embed_finish();  // (a prompt read left by the chunk before: its rows are uploaded first)
     if (!batch_.empty()) {  // a batched pass: each sequence's rows after its slot's token ids, into its slot's state
       for (const BatchSeq& q : batch_) {
         SlotHost& h = slot_host_[q.slot];
@@ -671,6 +672,24 @@
                                       nullptr));
       }
       ple_known_ = false;  // (the slots' pairs went to their records, not to ple_prev_; the next forward reads)
+      return;
+    }
+    // (a prompt chunk's rows are read on a worker while layer 0 runs; ple_block waits before its GEMMs. Only the
+    //  read moves behind layer 0; the same rows and buffers, so bit for bit)
+    if (T >= 128) {
+      ple_job_dst_ = ple_emb_;
+      ple_job_bytes_ = (size_t)T * hp.n_embd * 4;
+      std::vector<int> tk(tokens, tokens + T);
+      const int p0 = ple_prev_[0], p1 = ple_prev_[1];
+      ple_job_ = std::async(std::launch::async, [this, tk = std::move(tk), T, p0, p1]() {
+        ple_rows(tk.data(), T, p0, p1, 0);
+      });
+      ple_prev_[1] = T >= 2 ? tokens[T - 2] : ple_prev_[0];
+      ple_prev_[0] = tokens[T - 1];
+      const int32_t v[2] = {ple_prev_[0] + 1, ple_prev_[1] + 1};
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, layers_[pl].conv_state, CL_TRUE, ple_tok_off(), 8, v, 0, nullptr,
+                                    nullptr));
+      ple_known_ = true;
       return;
     }
     ple_rows(tokens, T, ple_prev_[0], ple_prev_[1], 0);
@@ -788,10 +807,13 @@
       if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
       h = INVALID_HANDLE_VALUE;
     }
+    const uint8_t* row(int s) const { return buf[s]; }
   };
-  std::unique_ptr<PleReader> ple_reader_;
+  // (eight buffered handles for a prompt chunk: 8 handles' overlapped reads reach ~0.6 s cold for 4K tokens' rows,
+  //  against 1.3 s on one; a single token uses one reader and no thread; bit for bit the same rows)
+  std::vector<std::unique_ptr<PleReader>> ple_readers_;
 #endif
-  // (the table's mapped bytes -> the reader's handle: Windows only, rows of <= 4 KB)
+  // (the table's mapped bytes -> the reader's handles: Windows only, rows of <= 4 KB)
   void ple_reader_init() {
 #ifdef _WIN32
     if (!ple_table_ || !ple_table_->dims.size() || ple_table_->dims[1] == 0) return;
@@ -799,17 +821,22 @@
     uint64_t off = 0;
     const size_t prb = (size_t)(ple_table_->nbytes / ple_table_->dims[1]);
     if (!f_.locate(ple_table_->data, ple_table_->nbytes, file, off) || prb == 0 || prb > 4096) return;
-    auto r = std::make_unique<PleReader>();
-    if (!r->open(file) || !r->h) return;
-    r->base = off;
-    r->rowb = prb;
-    ple_reader_ = std::move(r);
+    for (int i = 0; i < 8; ++i) {
+      auto r = std::make_unique<PleReader>();
+      if (!r->open(file) || !r->h) {
+        r->close();
+        break;
+      }
+      r->base = off;
+      r->rowb = prb;
+      ple_readers_.push_back(std::move(r));
+    }
 #endif
   }
   void ple_reader_close() {
 #ifdef _WIN32
-    if (ple_reader_) ple_reader_->close();
-    ple_reader_.reset();
+    for (auto& r : ple_readers_) r->close();
+    ple_readers_.clear();
 #endif
   }
   // those rows into ple_host_ rows r0 .. (asked for in one list first: prefetch_rows, 2026-12-13)
@@ -818,51 +845,67 @@
     const std::vector<const uint8_t*> a = ple_addr(tokens, T, p0, p1);
     const size_t prb = ple_table_->nbytes / ple_table_->dims[1], total = (size_t)T * nh;
 #ifdef _WIN32
-    if (ple_reader_ && prb == ple_reader_->rowb) {
-      PleReader& R = *ple_reader_;
+    std::vector<PleReader*> rs;
+    for (auto& r : ple_readers_)
+      if (r->rowb == prb) rs.push_back(r.get());
+    if (!rs.empty()) {
       auto deq = [&](size_t idx, const uint8_t* row) {
         const int t = (int)(idx / nh), h = (int)(idx % nh);
         dequant_row(ple_table_->type, row, dim, &ple_host_[(size_t)(r0 + t) * E + (size_t)h * dim]);
       };
-      int active[PleReader::kSlots];
-      int nactive = 0;
-      size_t next = 0;
-      size_t slot_idx[PleReader::kSlots] = {};
-      auto pump = [&](int s) {
-        while (next < total) {
-          const size_t idx = next++;
-          const uint64_t off = R.base + (uint64_t)(a[idx] - ple_table_->data);
-          const int st = R.start(s, off, prb);
-          if (st == 1) {
-            slot_idx[s] = idx;
-            active[nactive++] = s;
-            return;
+      auto pipe = [&](PleReader& R, size_t b, size_t e) {
+        int active[PleReader::kSlots];
+        int nactive = 0;
+        size_t next = b;
+        size_t slot_idx[PleReader::kSlots] = {};
+        auto pump = [&](int s) {
+          while (next < e) {
+            const size_t idx = next++;
+            const uint64_t off = R.base + (uint64_t)(a[idx] - ple_table_->data);
+            const int st = R.start(s, off, prb);
+            if (st == 1) {
+              slot_idx[s] = idx;
+              active[nactive++] = s;
+              return;
+            }
+            if (st == 0 && R.finish(s)) deq(idx, R.row(s));
+            else deq(idx, a[idx]);  // (a failed read: the mapping's own bytes, as before)
           }
-          if (st == 0 && R.finish(s)) deq(idx, R.buf[s]);
-          else deq(idx, a[idx]);  // (a failed read: the mapping's own bytes, as before)
+        };
+        for (int s = 0; s < PleReader::kSlots; ++s) pump(s);
+        while (nactive > 0) {
+          const int ai = R.wait_any(active, nactive);
+          if (ai < 0) {  // (cancel what is in flight, then the mapping's bytes)
+            for (int i = 0; i < nactive; ++i) {
+              const int s = active[i];
+              CancelIoEx(R.h, &R.ov[s]);
+              DWORD got = 0;
+              GetOverlappedResult(R.h, &R.ov[s], &got, TRUE);
+              deq(slot_idx[s], a[slot_idx[s]]);
+            }
+            while (next < e) deq(next++, a[next - 1]);
+            nactive = 0;
+            break;
+          }
+          const int s = active[ai];
+          const size_t idx = slot_idx[s];
+          active[ai] = active[--nactive];
+          if (R.finish(s)) deq(idx, R.row(s));
+          else deq(idx, a[idx]);
+          pump(s);
         }
       };
-      for (int s = 0; s < PleReader::kSlots; ++s) pump(s);
-      while (nactive > 0) {
-        const int ai = R.wait_any(active, nactive);
-        if (ai < 0) {  // (cancel what is in flight, then the mapping's bytes)
-          for (int i = 0; i < nactive; ++i) {
-            const int s = active[i];
-            CancelIoEx(R.h, &R.ov[s]);
-            DWORD got = 0;
-            GetOverlappedResult(R.h, &R.ov[s], &got, TRUE);
-            deq(slot_idx[s], a[slot_idx[s]]);
-          }
-          while (next < total) deq(next++, a[next - 1]);
-          nactive = 0;
-          break;
+      if (rs.size() >= 2 && total >= 256) {
+        const int nt = (int)rs.size();
+        std::vector<std::thread> th;
+        th.reserve((size_t)nt);
+        for (int i = 0; i < nt; ++i) {
+          const size_t b = total * (size_t)i / (size_t)nt, e = total * (size_t)(i + 1) / (size_t)nt;
+          th.emplace_back([&, i, b, e] { pipe(*rs[i], b, e); });
         }
-        const int s = active[ai];
-        const size_t idx = slot_idx[s];
-        active[ai] = active[--nactive];
-        if (R.finish(s)) deq(idx, R.buf[s]);
-        else deq(idx, a[idx]);
-        pump(s);
+        for (auto& t : th) t.join();
+      } else {
+        pipe(*rs[0], 0, total);
       }
       return;
     }
@@ -872,6 +915,19 @@
     for (int t = 0; t < T; ++t)
       for (int h = 0; h < nh; ++h)
         dequant_row(ple_table_->type, a[(size_t)t * nh + h], dim, &ple_host_[(size_t)(r0 + t) * E + (size_t)h * dim]);
+  }
+  // (a prompt chunk's PLE rows read while layer 0 runs: the worker fills ple_host_, this uploads at the PLE block)
+  std::future<void> ple_job_;
+  size_t ple_job_bytes_ = 0;
+  cl_mem ple_job_dst_ = nullptr;
+  void ple_embed_finish() {
+    if (!ple_job_.valid()) return;
+    ple_job_.wait();
+    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, ple_job_dst_, CL_TRUE, 0, ple_job_bytes_, ple_host_.data(), 0, nullptr,
+                                  nullptr));
+    ple_job_ = std::future<void>();
+    ple_job_dst_ = nullptr;
+    ple_job_bytes_ = 0;
   }
   // The rows of the prompt's next T tokens (two tokens of the prompt before them) read in on a thread while the GPU
   // works on the tokens before: forward's next chunk or segment then finds them in memory
@@ -978,6 +1034,7 @@
   // the dilated causal conv over the normed gated values (history in the layer's state)
   void ple_block(Layer& L, int T, int Mp) {
     const int E = hp.n_embd, W = hp.hce(), a32 = act32_for(false);
+    ple_embed_finish();  // (a prompt chunk's rows read on a worker; the GPU has run layer 0 meanwhile)
     if (L.ple_key.type == GGML_BF16 || L.ple_key.type == GGML_F32) {
       // (precise mode: the file's rows on f32 inputs, engine_load.h load_exact; 83 tokens of markdown, the block's
       //  value 0.45 % and its key 0.15 % off the two-pass reference with Q8_0 rows)

@@ -3,8 +3,9 @@
 ## Unreleased
 
 - **Qwen4's PLE table reads are through the OS file cache on Windows, not page faults on the file mapping**
-  (`zero/engine_flashnext.h` `PleReader`): one random-read token's 16 rows went from up to 1,093 ms to at most 2 ms,
-  and a 64-token generation's GPU idle time from 68 ms a token to 1.1 ms. The results are the same.
+  (`zero/engine_flashnext.h` `PleReader`): eight buffered handles read a prompt chunk's rows in parallel on a worker
+  while layer 0 runs (waited at the PLE block); one token's 16 rows went from up to 1,093 ms to at most 2 ms, and a
+  64-token generation's GPU idle time from 68 ms a token to 1.1 ms. The results are the same.
 
 - **Qwen4 in Fast on Arc B-series cards: short prompts about 23 % faster, long ones 3 %, writing 2.5 %.** The experts
   take each row of their input with one scale, in fewer and larger steps on the matrix units. On a B580 with UD-IQ4_XS a
